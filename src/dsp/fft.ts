@@ -1,17 +1,48 @@
-// In-place iterative radix-2 Cooley–Tukey FFT.
+// Radix-2 complex FFT with cached twiddle and bit-reversal tables.
 //
-// `re` and `im` hold the real and imaginary parts and must be the same length,
-// which must be a power of two. `inverse` toggles the transform direction; the
-// inverse pass divides by N so that fft(fft(x), inverse) === x.
-export function fft(re: Float32Array, im: Float32Array, inverse = false): void {
+// Every transform in the app (STFT, phase vocoder, chroma, tempo) goes through
+// here, so the tables are computed once per size and reused. `re` / `im` are
+// transformed in place; the inverse divides by N so inverse(forward(x)) === x.
+
+interface Plan {
+  n: number;
+  rev: Uint32Array;
+  cos: Float64Array;
+  sin: Float64Array;
+}
+
+const plans = new Map<number, Plan>();
+
+function plan(n: number): Plan {
+  let p = plans.get(n);
+  if (p) return p;
+  if (n & (n - 1)) throw new Error(`FFT size must be a power of two (got ${n})`);
+  const rev = new Uint32Array(n);
+  const bits = Math.log2(n) | 0;
+  for (let i = 0; i < n; i++) {
+    let r = 0;
+    for (let b = 0; b < bits; b++) r |= ((i >> b) & 1) << (bits - 1 - b);
+    rev[i] = r;
+  }
+  const half = n >> 1;
+  const cos = new Float64Array(half);
+  const sin = new Float64Array(half);
+  for (let i = 0; i < half; i++) {
+    cos[i] = Math.cos((2 * Math.PI * i) / n);
+    sin[i] = Math.sin((2 * Math.PI * i) / n);
+  }
+  p = { n, rev, cos, sin };
+  plans.set(n, p);
+  return p;
+}
+
+export function fft(re: Float32Array | Float64Array, im: Float32Array | Float64Array, inverse = false): void {
   const n = re.length;
   if (n <= 1) return;
+  const { rev, cos, sin } = plan(n);
 
-  // Bit-reversal permutation.
-  for (let i = 1, j = 0; i < n; i++) {
-    let bit = n >> 1;
-    for (; j & bit; bit >>= 1) j ^= bit;
-    j ^= bit;
+  for (let i = 0; i < n; i++) {
+    const j = rev[i];
     if (i < j) {
       const tr = re[i];
       re[i] = re[j];
@@ -22,34 +53,31 @@ export function fft(re: Float32Array, im: Float32Array, inverse = false): void {
     }
   }
 
-  for (let len = 2; len <= n; len <<= 1) {
-    const half = len >> 1;
-    const ang = ((inverse ? 2 : -2) * Math.PI) / len;
-    const wr = Math.cos(ang);
-    const wi = Math.sin(ang);
-    for (let i = 0; i < n; i += len) {
-      let cr = 1;
-      let ci = 0;
-      for (let k = 0; k < half; k++) {
-        const a = i + k;
+  const sign = inverse ? 1 : -1;
+  for (let size = 2; size <= n; size <<= 1) {
+    const half = size >> 1;
+    const step = n / size;
+    for (let start = 0; start < n; start += size) {
+      for (let k = 0, t = 0; k < half; k++, t += step) {
+        const wr = cos[t];
+        const wi = sign * sin[t];
+        const a = start + k;
         const b = a + half;
-        const vr = re[b] * cr - im[b] * ci;
-        const vi = re[b] * ci + im[b] * cr;
-        re[b] = re[a] - vr;
-        im[b] = im[a] - vi;
-        re[a] += vr;
-        im[a] += vi;
-        const ncr = cr * wr - ci * wi;
-        ci = cr * wi + ci * wr;
-        cr = ncr;
+        const xr = re[b] * wr - im[b] * wi;
+        const xi = re[b] * wi + im[b] * wr;
+        re[b] = re[a] - xr;
+        im[b] = im[a] - xi;
+        re[a] += xr;
+        im[a] += xi;
       }
     }
   }
 
   if (inverse) {
+    const s = 1 / n;
     for (let i = 0; i < n; i++) {
-      re[i] /= n;
-      im[i] /= n;
+      re[i] *= s;
+      im[i] *= s;
     }
   }
 }

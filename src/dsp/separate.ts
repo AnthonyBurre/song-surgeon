@@ -1,386 +1,726 @@
-import { stft, magnitude, reconstruct, type Stft } from './stft';
-import { hpssMasks } from './hpss';
-import { nmf, type NmfResult } from './nmf';
-import { loopTrim } from './loop';
-import { analyzePitch, type PitchResult } from './pitch';
+// Loop → layers.
+//
+// 1. The bar-aligned crop is closed into a seamless loop (wrap crossfade) and
+//    analysed *as a cycle*: it is padded with its own wrap-around, so the first
+//    and last STFT frames see exactly what a listener hears at the loop seam.
+// 2. HPSS splits the spectrogram into a percussive and a tonal stream.
+// 3. Each stream is factorised with KL-NMF on a log-frequency band axis (6–7×
+//    cheaper than linear bins, same musical resolution). Drum templates are
+//    seeded with sub / body / top priors; tone templates with register priors.
+// 4. Score-informed kick body: one tonal component's activation is pinned to
+//    the kick's decaying envelope, so the kick's sustained boom (which HPSS
+//    calls "harmonic") is pulled back into the kick.
+// 5. Regrouping by co-activation: tonal components that ring out after a drum
+//    hit join that drum; tonal components sharing a rhythmic fingerprint on the
+//    bar grid fuse into one instrument; inaudible scraps are folded away.
+// 6. Each group becomes a soft mask over the original complex STFT of every
+//    channel. Masks sum to one everywhere, so the layers add back up to the
+//    loop exactly — nothing is lost.
 
-export type StreamKind = 'percussive' | 'harmonic';
-// A displayed part is one of the analysis streams, or 'mixed' once the user
-// combines parts across streams in the UI.
-export type PartKind = StreamKind | 'mixed';
+import { stft, magnitude, applyMask, type Stft } from './stft';
+import { hpss } from './hpss';
+import { nmf, mulberry32, type NmfResult } from './nmf';
+import { loopTrim, circularPad } from './loop';
+import {
+  ringEnvelope,
+  spectralSummary,
+  stepPattern,
+  rms,
+  peakAbs,
+  downmix,
+  cosine,
+} from './features';
+import { chromaOf, tonality as tonalityOf, detectKey, type KeyInfo } from './key';
 
-// Auto-mode model-order selection. We over-segment each stream, then merge
-// components whose basis spectra are near-duplicates and fold away groups that
-// carry almost no energy — the surviving group count becomes the part count.
-// Auto deliberately leans conservative (≤2 per stream): splitting a part is the
-// escape hatch for going finer, but there's no merge, so we under-segment.
-const AUTO_MAX_COMPONENTS = 2;
-const AUTO_MERGE_SIM = 0.85; // spectral cosine above which two groups merge
-const AUTO_MIN_SHARE = 0.08; // groups below this energy share get merged away
-const AUTO_STREAM_PRESENCE = 0.04; // stream energy share below this → no parts
+export type Stream = 'perc' | 'tonal' | 'mixed';
+export type Role = 'kick' | 'snare' | 'hats' | 'perc' | 'bass' | 'chords' | 'lead' | 'texture' | 'mix';
+export type Detail = 'coarse' | 'balanced' | 'fine';
 
-// A stream is either auto (the system picks the count) or a fixed manual count.
-export type StreamConfig = { mode: 'auto' } | { mode: 'manual'; count: number };
-
-export interface LoopParams {
-  /** Final loop length in samples (the crop minus the crossfade tail). */
-  lengthSamples: number;
-  /** Wrap-around crossfade length in samples. */
-  crossfadeSamples: number;
+export interface LayerData {
+  channels: Float32Array[];
+  stream: Stream;
+  role: Role;
+  /** RMS of the mono layer. */
+  energy: number;
+  /** Fraction of the loop's power carried by this layer. */
+  share: number;
+  peak: number;
+  centroid: number;
+  lowRatio: number;
+  bands: Float32Array;
+  envelope: Float32Array;
+  pattern: Float32Array;
+  chroma: Float32Array;
+  tonality: number;
+  key: KeyInfo | null;
 }
 
-export interface SeparationParams {
-  fftSize: number;
-  hop: number;
-  iterations: number;
-  percussive: StreamConfig;
-  harmonic: StreamConfig;
-  /** When set, components are trimmed to a seamless loop (beat-synced). */
-  loop?: LoopParams;
+export interface SeparateInput {
+  /** Crop of every channel: `loopLength + crossfade` samples starting on a downbeat. */
+  channels: Float32Array[];
+  sampleRate: number;
+  loopLength: number;
+  crossfade: number;
+  bars: number;
+  detail: Detail;
 }
 
-export const DEFAULT_PARAMS: SeparationParams = {
-  fftSize: 2048,
-  hop: 512,
-  iterations: 80,
-  percussive: { mode: 'auto' },
-  harmonic: { mode: 'auto' },
+export type Progress = (fraction: number, stage: string) => void;
+
+const FFT = 2048;
+const HOP = 512;
+const ITERATIONS = 140;
+const MASK_POWER = 2;
+
+interface DetailConfig {
+  /** Frequency priors (Hz) for the drum components. */
+  perc: [number, number][];
+  /** Register priors (Hz) for the over-segmented upper tonal components. */
+  upper: [number, number][];
+  /** Rhythmic-fingerprint correlation above which tonal components fuse. */
+  rhythmSim: number;
+  mergeSim: number;
+  /** Layers below this perceptual share are folded into a neighbour. */
+  minShare: number;
+}
+
+const DETAIL: Record<Detail, DetailConfig> = {
+  coarse: {
+    perc: [[0, 180], [180, 20000]],
+    upper: [[200, 20000]],
+    rhythmSim: 0.8,
+    mergeSim: 0.9,
+    minShare: 0.03,
+  },
+  balanced: {
+    perc: [[0, 150], [150, 4500], [4500, 20000]],
+    upper: [[200, 900], [700, 3000], [2500, 20000]],
+    rhythmSim: 0.93,
+    mergeSim: 0.93,
+    minShare: 0.01,
+  },
+  fine: {
+    perc: [[0, 120], [120, 1500], [1500, 6000], [6000, 20000]],
+    upper: [[200, 600], [500, 1400], [1200, 3500], [3000, 20000]],
+    rhythmSim: 0.97,
+    mergeSim: 0.97,
+    minShare: 0.004,
+  },
 };
 
-export interface Component {
-  /** One entry per output channel (mono → 1, stereo → 2). */
-  channels: Float32Array[];
-  kind: PartKind;
-  /** RMS energy, used for ordering and display. */
-  energy: number;
-  /** Estimated pitch / key; unpitched for percussive parts. */
-  pitch?: PitchResult;
+const STREAM_PRESENCE = 0.03;
+
+// --- Log-frequency band axis ----------------------------------------------
+
+interface BandMap {
+  /** Band index for every linear bin. */
+  bandOf: Int32Array;
+  /** Centre frequency of every band. */
+  centre: Float32Array;
+  count: number;
 }
 
-export interface SeparationResult {
-  components: Component[];
-  sampleRate: number;
+const bandMaps = new Map<string, BandMap>();
+
+/** Bins below 400 Hz are kept individually; above, grouped into 1/24-octave bands. */
+export function bandMap(bins: number, sampleRate: number, fftSize: number): BandMap {
+  const key = `${bins}:${sampleRate}:${fftSize}`;
+  const cached = bandMaps.get(key);
+  if (cached) return cached;
+  const binHz = sampleRate / fftSize;
+  const split = 400;
+  const perOctave = 24;
+  const bandOf = new Int32Array(bins);
+  const centres: number[] = [];
+  let lastBand = -1;
+  let lastKey = '';
+  for (let b = 0; b < bins; b++) {
+    const f = b * binHz;
+    const k = f < split ? `b${b}` : `l${Math.floor(Math.log2(f / split) * perOctave)}`;
+    if (k !== lastKey) {
+      lastBand++;
+      lastKey = k;
+      centres.push(f);
+    } else {
+      centres[lastBand] = 0.5 * (centres[lastBand] + f);
+    }
+    bandOf[b] = lastBand;
+  }
+  const map = { bandOf, centre: Float32Array.from(centres), count: lastBand + 1 };
+  bandMaps.set(key, map);
+  return map;
 }
 
-function rms(x: Float32Array): number {
-  let s = 0;
-  for (let i = 0; i < x.length; i++) s += x[i] * x[i];
-  return Math.sqrt(s / Math.max(1, x.length));
+function sigmoid(x: number): number {
+  return 1 / (1 + Math.exp(-x));
 }
 
-function downmix(channels: Float32Array[]): Float32Array {
-  if (channels.length === 1) return channels[0];
-  const len = channels[0].length;
-  const out = new Float32Array(len);
-  for (const ch of channels) for (let i = 0; i < len; i++) out[i] += ch[i];
-  const scale = 1 / channels.length;
-  for (let i = 0; i < len; i++) out[i] *= scale;
+function template(map: BandMap, lo: number, hi: number): Float32Array {
+  const w = new Float32Array(map.count);
+  for (let j = 0; j < map.count; j++) {
+    const f = Math.max(10, map.centre[j]);
+    const a = lo <= 0 ? 1 : sigmoid((Math.log2(f) - Math.log2(lo)) / 0.12);
+    const b = hi >= 20000 ? 1 : sigmoid((Math.log2(hi) - Math.log2(f)) / 0.12);
+    w[j] = 0.015 + a * b;
+  }
+  return w;
+}
+
+// --- Core -----------------------------------------------------------------
+
+interface Candidate {
+  mask: Float32Array; // frame-major, linear bins
+  stream: Stream;
+  /** Mean linear band magnitude — for similarity. */
+  spectrum: Float32Array;
+  /** Perceptual (A-weighted) power share of the loop. */
+  share: number;
+  /** Perceptual level per frame — for co-activation. */
+  act: Float32Array;
+  centroid: number;
+}
+
+/** How STFT frames map onto the loop, for folding activations onto the bar grid. */
+interface Fold {
+  pad: number;
+  loopLength: number;
+  bars: number;
+}
+
+const RHYTHM_STEPS = 32;
+
+/** Fold a 32-step bar fingerprint onto one beat (8 steps). */
+function beatShape(r: Float32Array): Float32Array {
+  const out = new Float32Array(8);
+  for (let i = 0; i < r.length; i++) out[i % 8] += r[i];
   return out;
 }
 
-// Build the freq-major matrix V (bins x frames) for one HPSS stream, by
-// applying that stream's soft mask to the magnitude spectrogram and transposing
-// from the frame-major layout used elsewhere.
-function streamMatrix(
-  mag: Float32Array,
-  streamMask: Float32Array,
-  frames: number,
-  bins: number,
-): Float32Array {
-  const V = new Float32Array(bins * frames);
+/**
+ * Rhythmic fingerprint: activation folded onto a 32-step bar (averaged over the
+ * loop's bars). Instruments in loop music have characteristic gates — off-beat
+ * bass, chord stabs, 16th arps, sustained pads — that survive chord changes,
+ * which is exactly what spectral templates alone can't see.
+ */
+function rhythmOf(act: Float32Array, fold: Fold): Float32Array {
+  const out = new Float32Array(RHYTHM_STEPS);
+  const cnt = new Float32Array(RHYTHM_STEPS);
+  const barLen = fold.loopLength / fold.bars;
+  for (let t = 0; t < act.length; t++) {
+    const centre = t * HOP + FFT / 2 - fold.pad;
+    if (centre < 0 || centre >= fold.loopLength) continue;
+    const step = Math.floor(((centre % barLen) / barLen) * RHYTHM_STEPS) % RHYTHM_STEPS;
+    out[step] += act[t];
+    cnt[step] += 1;
+  }
+  for (let i = 0; i < RHYTHM_STEPS; i++) out[i] /= cnt[i] || 1;
+  return out;
+}
+
+/** A-weighting power gain per linear bin, so shares reflect what we hear, not sub-bass power. */
+function aWeights(bins: number, sampleRate: number, fftSize: number): Float32Array {
+  const w = new Float32Array(bins);
+  for (let b = 1; b < bins; b++) {
+    const f = (b * sampleRate) / fftSize;
+    const f2 = f * f;
+    const ra = (12194 ** 2 * f2 * f2) / ((f2 + 20.6 ** 2) * Math.sqrt((f2 + 107.7 ** 2) * (f2 + 737.9 ** 2)) * (f2 + 12194 ** 2));
+    w[b] = (ra * 1.2589) ** 2;
+  }
+  return w;
+}
+
+function weightedPower(mag: Float32Array, mask: Float32Array | null, aw: Float32Array, bins: number): number {
+  let s = 0;
+  for (let i = 0; i < mag.length; i++) {
+    const v = mask ? mag[i] * mask[i] : mag[i];
+    s += v * v * aw[i % bins];
+  }
+  return s;
+}
+
+function bandMatrix(mag: Float32Array, mask: Float32Array | null, frames: number, bins: number, map: BandMap): Float32Array {
+  const F = map.count;
+  const V = new Float32Array(F * frames);
   for (let t = 0; t < frames; t++) {
+    const row = t * bins;
     for (let b = 0; b < bins; b++) {
-      const src = t * bins + b;
-      V[b * frames + t] = mag[src] * streamMask[src];
+      const v = mask ? mag[row + b] * mask[row + b] : mag[row + b];
+      V[map.bandOf[b] * frames + t] += v;
     }
   }
   return V;
 }
 
-// Turn one NMF component into a frame-major soft mask, multiplied by its
-// stream's mask so that all components across both streams sum back to ~1.
-function componentMask(
+/** Turn grouped NMF components into linear-bin masks, scaled by the stream mask. */
+function groupMasks(
   fit: NmfResult,
-  k: number,
+  groups: number[][],
   streamMask: Float32Array,
   frames: number,
   bins: number,
-): Float32Array {
-  const { W, H, K } = fit;
-  const mask = new Float32Array(frames * bins);
-  for (let t = 0; t < frames; t++) {
-    for (let b = 0; b < bins; b++) {
-      let denom = 0;
-      for (let j = 0; j < K; j++) denom += W[b * K + j] * H[j * frames + t];
-      const share = (W[b * K + k] * H[k * frames + t]) / (denom + 1e-12);
-      const idx = t * bins + b;
-      mask[idx] = streamMask[idx] * share;
-    }
-  }
-  return mask;
-}
-
-function streamEnergyShare(mag: Float32Array, streamMask: Float32Array): number {
-  let stream = 0;
-  let total = 0;
-  for (let i = 0; i < mag.length; i++) {
-    total += mag[i];
-    stream += mag[i] * streamMask[i];
-  }
-  return total > 0 ? stream / total : 0;
-}
-
-// Cluster the K over-segmented NMF components into groups (arrays of indices).
-// Average-linkage agglomeration on basis-spectrum cosine merges near-duplicate
-// templates; a second pass folds negligible-energy groups into their closest
-// neighbour. Every index lands in exactly one group, so conservation holds.
-function clusterComponents(fit: NmfResult): number[][] {
-  const { W, H, F, K, T } = fit;
-  if (K <= 1) return K === 1 ? [[0]] : [];
-
-  // Pairwise cosine of the (non-negative) basis columns.
-  const norm = new Float32Array(K);
-  for (let k = 0; k < K; k++) {
-    let s = 0;
-    for (let b = 0; b < F; b++) s += W[b * K + k] * W[b * K + k];
-    norm[k] = Math.sqrt(s) + 1e-12;
-  }
-  const cos = (i: number, j: number): number => {
-    let s = 0;
-    for (let b = 0; b < F; b++) s += W[b * K + i] * W[b * K + j];
-    return s / (norm[i] * norm[j]);
-  };
-
-  // Component weight ≈ total spectral mass (basis sum × activation sum).
-  const weight = new Float32Array(K);
-  for (let k = 0; k < K; k++) {
-    let wSum = 0;
-    for (let b = 0; b < F; b++) wSum += W[b * K + k];
-    let hSum = 0;
-    for (let t = 0; t < T; t++) hSum += H[k * T + t];
-    weight[k] = wSum * hSum;
-  }
-  let totalWeight = 0;
-  for (let k = 0; k < K; k++) totalWeight += weight[k];
-  totalWeight = totalWeight || 1;
-
-  let groups: number[][] = Array.from({ length: K }, (_, k) => [k]);
-
-  const linkage = (a: number[], b: number[]): number => {
-    let s = 0;
-    for (const i of a) for (const j of b) s += cos(i, j);
-    return s / (a.length * b.length);
-  };
-  const groupShare = (g: number[]): number => {
-    let w = 0;
-    for (const k of g) w += weight[k];
-    return w / totalWeight;
-  };
-
-  // Pass 1: merge the most-similar pair while it clears the threshold.
-  while (groups.length > 1) {
-    let bestSim = -Infinity;
-    let bi = 0;
-    let bj = 1;
-    for (let i = 0; i < groups.length; i++) {
-      for (let j = i + 1; j < groups.length; j++) {
-        const sim = linkage(groups[i], groups[j]);
-        if (sim > bestSim) {
-          bestSim = sim;
-          bi = i;
-          bj = j;
-        }
-      }
-    }
-    if (bestSim < AUTO_MERGE_SIM) break;
-    groups[bi] = groups[bi].concat(groups[bj]);
-    groups.splice(bj, 1);
-  }
-
-  // Pass 2: fold any negligible-energy group into its most-similar neighbour.
-  while (groups.length > 1) {
-    let minShare = Infinity;
-    let mi = 0;
-    for (let i = 0; i < groups.length; i++) {
-      const share = groupShare(groups[i]);
-      if (share < minShare) {
-        minShare = share;
-        mi = i;
-      }
-    }
-    if (minShare >= AUTO_MIN_SHARE) break;
-    let bestSim = -Infinity;
-    let target = -1;
-    for (let i = 0; i < groups.length; i++) {
-      if (i === mi) continue;
-      const sim = linkage(groups[mi], groups[i]);
-      if (sim > bestSim) {
-        bestSim = sim;
-        target = i;
-      }
-    }
-    groups[target] = groups[target].concat(groups[mi]);
-    groups.splice(mi, 1);
-  }
-
-  return groups;
-}
-
-// Decide how many NMF components to fit for a stream, before any clustering.
-function streamRank(config: StreamConfig, mag: Float32Array, streamMask: Float32Array): number {
-  if (config.mode === 'manual') return Math.max(0, config.count);
-  return streamEnergyShare(mag, streamMask) < AUTO_STREAM_PRESENCE ? 0 : AUTO_MAX_COMPONENTS;
-}
-
-// Factor one stream and return a frame-major soft mask per output part. In auto
-// mode the over-segmented components are clustered down to the part count.
-function streamMasks(
-  mag: Float32Array,
-  streamMask: Float32Array,
-  frames: number,
-  bins: number,
-  k: number,
-  auto: boolean,
-  iterations: number,
-  seed: number,
-  onProgress?: (fraction: number) => void,
+  map: BandMap,
 ): Float32Array[] {
-  if (k <= 0) return [];
-  const rank = Math.min(k, frames, bins);
-  const V = streamMatrix(mag, streamMask, frames, bins);
-  const fit = nmf(V, bins, frames, rank, iterations, seed, onProgress);
-
-  const groups = auto
-    ? clusterComponents(fit)
-    : Array.from({ length: rank }, (_, c) => [c]);
-
-  return groups.map((group) => {
+  const { W, H, K, F } = fit;
+  const T = frames;
+  const contrib = new Float32Array(K * F * T);
+  const total = new Float32Array(F * T);
+  for (let k = 0; k < K; k++) {
+    for (let f = 0; f < F; f++) {
+      const w = W[f * K + k];
+      const base = (k * F + f) * T;
+      for (let t = 0; t < T; t++) {
+        const v = Math.pow(w * H[k * T + t], MASK_POWER);
+        contrib[base + t] = v;
+        total[f * T + t] += v;
+      }
+    }
+  }
+  return groups.map((g) => {
     const mask = new Float32Array(frames * bins);
-    for (const c of group) {
-      const cm = componentMask(fit, c, streamMask, frames, bins);
-      for (let i = 0; i < mask.length; i++) mask[i] += cm[i];
+    for (let t = 0; t < T; t++) {
+      for (let b = 0; b < bins; b++) {
+        const f = map.bandOf[b];
+        const tot = total[f * T + t];
+        let share: number;
+        if (tot <= 1e-30) share = 1 / groups.length;
+        else {
+          let s = 0;
+          for (const k of g) s += contrib[(k * F + f) * T + t];
+          share = s / tot;
+        }
+        const i = t * bins + b;
+        mask[i] = streamMask[i] * share;
+      }
     }
     return mask;
   });
 }
 
-// Apply a frame-major mask to every channel's complex STFT and trim/loop the
-// resulting signals to a common length.
-function renderComponent(
-  channelStfts: Stft[],
-  mask: Float32Array,
-  kind: PartKind,
-  targetLength: number,
-  sampleRate: number,
-  loop?: LoopParams,
-): Component {
-  const channels = channelStfts.map((s) => {
-    let sig = reconstruct(s, mask);
-    if (loop) {
-      sig = loopTrim(sig, loop.lengthSamples, loop.crossfadeSamples);
-    } else if (sig.length !== targetLength) {
-      sig = sig.subarray(0, targetLength);
+function pearson(a: Float32Array, b: Float32Array): number {
+  const n = Math.min(a.length, b.length);
+  let ma = 0;
+  let mb = 0;
+  for (let i = 0; i < n; i++) {
+    ma += a[i];
+    mb += b[i];
+  }
+  ma /= n;
+  mb /= n;
+  let num = 0;
+  let da = 0;
+  let db = 0;
+  for (let i = 0; i < n; i++) {
+    const x = a[i] - ma;
+    const y = b[i] - mb;
+    num += x * y;
+    da += x * x;
+    db += y * y;
+  }
+  const d = Math.sqrt(da * db);
+  return d > 0 ? num / d : 0;
+}
+
+/** Peak-hold with exponential decay: turns attack spikes into note envelopes. */
+function decayed(x: Float32Array, frames: number): Float32Array {
+  const k = Math.exp(-1 / frames);
+  const out = new Float32Array(x.length);
+  let e = 0;
+  for (let pass = 0; pass < 2; pass++)
+    for (let i = 0; i < x.length; i++) {
+      e = Math.max(x[i], e * k);
+      out[i] = e;
     }
-    return sig;
-  });
-  // Pitch of broadband percussion is meaningless, so only tonal streams are
-  // analyzed (the mask is applied per channel, so channel 0 is representative).
-  const pitch = kind === 'percussive' ? undefined : analyzePitch(channels[0], sampleRate);
-  return { channels, kind, energy: rms(channels[0]), pitch };
+  return out;
 }
 
-function channelStfts(channels: Float32Array[], analysis: Stft, fftSize: number, hop: number): Stft[] {
-  // Mono reuses the analysis STFT; stereo transforms each input channel once.
-  return channels.length === 1 ? [analysis] : channels.map((ch) => stft(ch, fftSize, hop));
+function candidate(
+  mask: Float32Array,
+  stream: Stream,
+  mag: Float32Array,
+  aw: Float32Array,
+  total: number,
+  frames: number,
+  bins: number,
+  map: BandMap,
+  binHz: number,
+): Candidate {
+  const spectrum = new Float32Array(map.count);
+  const act = new Float32Array(frames);
+  let power = 0;
+  let num = 0;
+  let den = 0;
+  for (let t = 0; t < frames; t++) {
+    const row = t * bins;
+    let a = 0;
+    for (let b = 0; b < bins; b++) {
+      const v = mag[row + b] * mask[row + b];
+      spectrum[map.bandOf[b]] += v;
+      const p = v * v * aw[b];
+      a += p;
+      num += b * binHz * v * v;
+      den += v * v;
+    }
+    act[t] = Math.sqrt(a);
+    power += a;
+  }
+  return { mask, stream, spectrum, share: total > 0 ? power / total : 0, act, centroid: den > 0 ? num / den : 0 };
 }
 
-// Full pipeline: STFT → HPSS → per-stream NMF (auto-clustered) → masked
-// reconstruction. Analysis is mono; masks are applied to each input channel so
-// output keeps the stereo image (Component.channels has one entry per channel).
-export function separate(
-  channels: Float32Array[],
-  sampleRate: number,
-  params: SeparationParams = DEFAULT_PARAMS,
-  onProgress?: (fraction: number, stage: string) => void,
-): SeparationResult {
-  onProgress?.(0.02, 'Analyzing spectrum');
-  const mono = downmix(channels);
-  const sMono = stft(mono, params.fftSize, params.hop);
-  const mag = magnitude(sMono);
+function merge(into: Candidate, from: Candidate, stream: Stream): Candidate {
+  for (let i = 0; i < into.mask.length; i++) into.mask[i] += from.mask[i];
+  for (let i = 0; i < into.spectrum.length; i++) into.spectrum[i] += from.spectrum[i];
+  const act = new Float32Array(into.act.length);
+  for (let i = 0; i < act.length; i++) act[i] = Math.hypot(into.act[i], from.act[i]);
+  const w = into.share + from.share || 1;
+  return {
+    mask: into.mask,
+    stream,
+    spectrum: into.spectrum,
+    share: into.share + from.share,
+    act,
+    centroid: (into.centroid * into.share + from.centroid * from.share) / w,
+  };
+}
 
-  onProgress?.(0.08, 'Splitting harmonic / percussive');
-  const { harmonic, percussive } = hpssMasks(mag, sMono.frames, sMono.bins);
+function mergedStream(a: Candidate, b: Candidate): Stream {
+  if (a.stream === b.stream) return a.stream;
+  const minor = Math.min(a.share, b.share) / (a.share + b.share || 1);
+  return minor < 0.25 ? (a.share >= b.share ? a.stream : b.stream) : 'mixed';
+}
 
-  let kPerc = streamRank(params.percussive, mag, percussive);
-  let kHarm = streamRank(params.harmonic, mag, harmonic);
-  // Auto mode should never produce nothing for an audible clip: keep one part on
-  // the louder stream if both fell below the presence threshold.
-  if (kPerc === 0 && kHarm === 0 && params.percussive.mode === 'auto' && params.harmonic.mode === 'auto') {
-    if (streamEnergyShare(mag, percussive) >= streamEnergyShare(mag, harmonic)) kPerc = 1;
-    else kHarm = 1;
+/**
+ * Regroup and tidy candidates:
+ *  1. Co-activation: low tonal components that pulse with the kick are the
+ *     kick's sustained body (HPSS calls any decaying sine "harmonic") — give
+ *     them back to the kick.
+ *  2. Merge near-identical spectra within a stream.
+ *  3. Fold layers too quiet to matter into their most similar neighbour.
+ */
+function regroup(cands: Candidate[], cfg: DetailConfig, fold: Fold): Candidate[] {
+  let list = [...cands];
+  // The kick: the lowest drum component (its centroid includes the click, so
+  // it can sit well above the body's fundamental).
+  let kick: Candidate | null = null;
+  for (const c of list) if (c.stream === 'perc' && c.centroid < 400 && (!kick || c.centroid < kick.centroid)) kick = c;
+  if (kick) {
+    // The body rings on after the click. Two tests: frame-by-frame
+    // co-activation with the kick's decaying envelope, or — for a sub tail that
+    // swells a step after the attack — a per-beat shape that sits mostly in the
+    // half-beat following the kick.
+    const env = decayed(kick.act, 12);
+    const kickBeat = beatShape(rhythmOf(kick.act, fold));
+    const kickPeak = kickBeat.indexOf(Math.max(...kickBeat));
+    const body = list.filter((c) => {
+      if (c.stream !== 'tonal' || c.centroid >= 130) return false;
+      if (pearson(c.act, env) > 0.5) return true;
+      const shape = beatShape(rhythmOf(c.act, fold));
+      let after = 0;
+      let total = 0;
+      for (let i = 0; i < 8; i++) {
+        total += shape[i];
+        if ((i - kickPeak + 8) % 8 < 4) after += shape[i];
+      }
+      return total > 0 && after / total > 0.62;
+    });
+    let merged = kick;
+    for (const c of body) merged = merge(merged, c, 'perc');
+    list = list.filter((c) => !body.includes(c)).map((c) => (c === kick ? merged : c));
   }
 
-  // NMF dominates the cost; map its per-stream progress onto [0.15, 0.95].
-  const total = Math.max(1, kPerc + kHarm);
-  let finished = 0;
-  const streamProgress = (count: number) => (frac: number) => {
-    onProgress?.(0.15 + 0.8 * ((finished + frac * count) / total), 'Extracting components');
+  // Same idea for every other drum: a tonal component that rises and decays
+  // with a drum hit is that hit's ring-out (clap reverb, tom tone, hat sizzle).
+  for (const drum of list.filter((c) => c.stream === 'perc')) {
+    const env = decayed(drum.act, 10);
+    const tails = list.filter((c) => c.stream === 'tonal' && pearson(c.act, env) > 0.6);
+    if (!tails.length) continue;
+    let merged = drum;
+    for (const t of tails) merged = merge(merged, t, 'perc');
+    list = list.filter((c) => !tails.includes(c)).map((c) => (c === drum ? merged : c));
+  }
+
+  // Tonal components → instruments: agglomerate by rhythmic fingerprint,
+  // within a plausible register span.
+  for (;;) {
+    let best = -Infinity;
+    let bi = -1;
+    let bj = -1;
+    for (let i = 0; i < list.length; i++)
+      for (let j = i + 1; j < list.length; j++) {
+        const a = list[i];
+        const b = list[j];
+        if (a.stream !== 'tonal' || b.stream !== 'tonal') continue;
+        if (Math.abs(Math.log2((a.centroid + 1) / (b.centroid + 1))) > 1) continue;
+        const sim = pearson(rhythmOf(a.act, fold), rhythmOf(b.act, fold));
+        if (sim > best) {
+          best = sim;
+          bi = i;
+          bj = j;
+        }
+      }
+    if (bi < 0 || best < cfg.rhythmSim) break;
+    list[bi] = merge(list[bi], list[bj], 'tonal');
+    list = list.filter((_, k) => k !== bj);
+  }
+
+  let changed = true;
+  while (changed && list.length > 1) {
+    changed = false;
+    outer: for (let i = 0; i < list.length; i++)
+      for (let j = i + 1; j < list.length; j++) {
+        const a = list[i];
+        const b = list[j];
+        if (a.stream !== b.stream) continue;
+        if (cosine(a.spectrum, b.spectrum) > cfg.mergeSim && pearson(a.act, b.act) > 0.6) {
+          list[i] = merge(a, b, a.stream);
+          list.splice(j, 1);
+          changed = true;
+          break outer;
+        }
+      }
+  }
+
+  while (list.length > 1) {
+    let mi = 0;
+    list.forEach((c, i) => {
+      if (c.share < list[mi].share) mi = i;
+    });
+    if (list[mi].share >= cfg.minShare) break;
+    const small = list[mi];
+    let target = -1;
+    let best = -Infinity;
+    list.forEach((c, i) => {
+      if (i === mi) return;
+      const s = cosine(small.spectrum, c.spectrum) + (c.stream === small.stream ? 0.3 : 0);
+      if (s > best) {
+        best = s;
+        target = i;
+      }
+    });
+    list[target] = merge(list[target], small, mergedStream(list[target], small));
+    list = list.filter((_, i) => i !== mi);
+  }
+  return list;
+}
+
+export function inferRole(stream: Stream, centroid: number, lowRatio: number, tonality: number): Role {
+  if (stream === 'perc') {
+    if (lowRatio > 0.45 || centroid < 260) return 'kick';
+    if (centroid > 6500) return 'hats';
+    if (centroid > 3200) return 'perc';
+    return 'snare';
+  }
+  if (stream === 'tonal') {
+    if (lowRatio > 0.4 || centroid < 320) return 'bass';
+    if (tonality < 0.035) return 'texture';
+    if (centroid < 1600) return 'chords';
+    return 'lead';
+  }
+  return 'mix';
+}
+
+/** Everything the UI and matcher need to know about one rendered layer. */
+export function describeLayer(
+  channels: Float32Array[],
+  stream: Stream,
+  sampleRate: number,
+  bars: number,
+  totalPower: number,
+): LayerData {
+  const mono = downmix(channels);
+  const energy = rms(mono);
+  const { centroid, lowRatio, bands } = spectralSummary(mono, sampleRate);
+  const chroma = chromaOf(mono, sampleRate, { sustainOnly: false });
+  const tonality = tonalityOf(chroma);
+  const role = inferRole(stream, centroid, lowRatio, tonality);
+  const key = stream !== 'perc' && tonality > 0.035 && role !== 'texture' ? detectKey(chroma) : null;
+  return {
+    channels,
+    stream,
+    role,
+    energy,
+    share: totalPower > 0 ? (energy * energy) / totalPower : 0,
+    peak: peakAbs(mono),
+    centroid,
+    lowRatio,
+    bands,
+    envelope: ringEnvelope(mono),
+    pattern: stepPattern(mono, Math.max(1, Math.round(bars * 16))),
+    chroma,
+    tonality,
+    key,
   };
+}
 
-  const percMasks = streamMasks(mag, percussive, sMono.frames, sMono.bins, kPerc, params.percussive.mode === 'auto', params.iterations, 1, streamProgress(kPerc));
-  finished += kPerc;
-  const harmMasks = streamMasks(mag, harmonic, sMono.frames, sMono.bins, kHarm, params.harmonic.mode === 'auto', params.iterations, 7, streamProgress(kHarm));
-  finished += kHarm;
+function circularStfts(loops: Float32Array[], pad: number): Stft[] {
+  return loops.map((l) => stft(circularPad(l, pad), FFT, HOP));
+}
 
-  const stfts = channelStfts(channels, sMono, params.fftSize, params.hop);
-  const targetLength = mono.length;
-  const components: Component[] = [
-    ...percMasks.map((m) => renderComponent(stfts, m, 'percussive', targetLength, sampleRate, params.loop)),
-    ...harmMasks.map((m) => renderComponent(stfts, m, 'harmonic', targetLength, sampleRate, params.loop)),
-  ];
-  onProgress?.(1, 'Done');
+function renderLayer(stfts: Stft[], mask: Float32Array, pad: number, length: number): Float32Array[] {
+  return stfts.map((s) => applyMask(s, mask).slice(pad, pad + length));
+}
 
-  // Loudest first within the percussive→harmonic grouping.
-  components.sort((a, b) => {
-    if (a.kind !== b.kind) return a.kind === 'percussive' ? -1 : 1;
-    return b.energy - a.energy;
+function priorMatrix(map: BandMap, priors: Float32Array[]): Float32Array {
+  const K = priors.length;
+  const W = new Float32Array(map.count * K);
+  priors.forEach((t, k) => {
+    for (let f = 0; f < map.count; f++) W[f * K + k] = t[f];
+  });
+  return W;
+}
+
+export function separate(input: SeparateInput, progress: Progress = () => {}): LayerData[] {
+  const { sampleRate, loopLength, crossfade, bars } = input;
+  const cfg = DETAIL[input.detail];
+  progress(0.01, 'Closing the loop');
+  const loops = input.channels.map((ch) => loopTrim(ch, loopLength, crossfade));
+  const mono = downmix(loops);
+  // Two windows of wrap-around on each side: every real sample is covered by
+  // full-weight frames that see the loop exactly as it will be heard.
+  const pad = 2 * FFT;
+  const stfts = circularStfts(loops, pad);
+  const monoStft = loops.length === 1 ? stfts[0] : stft(circularPad(mono, pad), FFT, HOP);
+  const mag = magnitude(monoStft);
+  const { frames, bins } = monoStft;
+  const map = bandMap(bins, sampleRate, FFT);
+  const aw = aWeights(bins, sampleRate, FFT);
+  const totalPower = weightedPower(mag, null, aw, bins);
+  const binHz = sampleRate / FFT;
+
+  progress(0.06, 'Splitting drums from tones');
+  const { percussive, harmonic } = hpss(mag, frames, bins, { timeWidth: 19, freqWidth: 21, power: 2 });
+  const percShare = weightedPower(mag, percussive, aw, bins) / totalPower;
+  const tonalShare = weightedPower(mag, harmonic, aw, bins) / totalPower;
+
+  // Drum templates: sub / body / top bands.
+  const percPriors = percShare < STREAM_PRESENCE ? [template(map, 0, 20000)] : cfg.perc.map(([lo, hi]) => template(map, lo, hi));
+  // Tone templates: a "kick body" seeded with the kick's own timing, a bass
+  // band, and N upper components that start from the same broad template with
+  // random tilt — they separate by *when* they play (chords vs. lead), which
+  // frequency bands alone can't do.
+  const rng = mulberry32(29);
+  const upper = ([lo, hi]: [number, number]) => {
+    const t = template(map, lo, hi);
+    for (let f = 0; f < t.length; f++) t[f] *= 0.4 + 1.2 * rng();
+    return t;
+  };
+  const tonalPresent = tonalShare >= STREAM_PRESENCE;
+  const tonalPriors = tonalPresent
+    ? [template(map, 0, 110), template(map, 0, 260), ...cfg.upper.map(upper)]
+    : [template(map, 0, 20000)];
+  const totalK = percPriors.length + tonalPriors.length;
+  const stage = (offset: number, k: number, label: string) => (f: number) => progress(0.12 + 0.66 * ((offset + f * k) / totalK), label);
+
+  const percV = bandMatrix(mag, percussive, frames, bins, map);
+  const percFit = nmf(percV, map.count, frames, percPriors.length, {
+    iterations: ITERATIONS,
+    seed: 11,
+    initW: priorMatrix(map, percPriors),
+    onProgress: stage(0, percPriors.length, 'Factorising drums'),
   });
 
-  return { components, sampleRate };
+  const tonalV = bandMatrix(mag, harmonic, frames, bins, map);
+  // Score-informed kick body: component 0's activation is *fixed* to the kick's
+  // decaying envelope, so it can only absorb low energy that rings on after
+  // each kick — the sustained body HPSS wrongly calls "harmonic".
+  let initH: Float32Array | undefined;
+  let fixedH: boolean[] | undefined;
+  if (tonalPresent && percShare >= STREAM_PRESENCE) {
+    initH = new Float32Array(tonalPriors.length * frames);
+    const kickAct = percFit.H.subarray(0, frames);
+    const env = decayed(kickAct, Math.max(2, (0.16 * sampleRate) / HOP));
+    let max = 0;
+    for (let t = 0; t < frames; t++) max = Math.max(max, env[t]);
+    for (let t = 0; t < frames; t++) initH[t] = max > 0 ? env[t] / max : 0;
+    fixedH = tonalPriors.map((_, k) => k === 0);
+  }
+  const tonalFit = nmf(tonalV, map.count, frames, tonalPriors.length, {
+    iterations: ITERATIONS,
+    seed: 23,
+    initW: priorMatrix(map, tonalPriors),
+    initH,
+    fixedH,
+    onProgress: stage(percPriors.length, tonalPriors.length, 'Factorising tones'),
+  });
+
+  progress(0.8, 'Grouping layers');
+  const singles = (k: number) => Array.from({ length: k }, (_, i) => [i]);
+  const percMasks = groupMasks(percFit, singles(percPriors.length), percussive, frames, bins, map);
+  const tonalMasks = groupMasks(tonalFit, singles(tonalPriors.length), harmonic, frames, bins, map);
+  const make = (m: Float32Array, s: Stream) => candidate(m, s, mag, aw, totalPower, frames, bins, map, binHz);
+  const percCands = percMasks.map((m) => make(m, 'perc'));
+  const tonalCands = tonalMasks.map((m) => make(m, 'tonal'));
+  if (fixedH) {
+    // Hand the kick body straight back to the kick.
+    const body = tonalCands.shift()!;
+    percCands[0] = merge(percCands[0], body, 'perc');
+  }
+  const groups = regroup([...percCands, ...tonalCands], cfg, {
+    pad,
+    loopLength,
+    bars,
+  });
+
+  progress(0.86, 'Rendering layers');
+  const loopPower = rms(mono) ** 2;
+  const shareSum = groups.reduce((a, g) => a + g.share, 0) || 1;
+  const layers = groups.map((g, i) => {
+    const channels = renderLayer(stfts, g.mask, pad, loopLength);
+    progress(0.86 + (0.13 * (i + 1)) / groups.length, 'Measuring layers');
+    const layer = describeLayer(channels, g.stream, sampleRate, bars, loopPower);
+    layer.share = g.share / shareSum;
+    return layer;
+  });
+  progress(1, 'Done');
+  return sortLayers(layers);
 }
 
-export interface SplitOptions {
-  fftSize: number;
-  hop: number;
-  iterations: number;
+/** Innermost ring first: sort by spectral centroid (sub → air). */
+export function sortLayers(layers: LayerData[]): LayerData[] {
+  return layers.sort((a, b) => a.centroid - b.centroid);
 }
 
-// Break a single existing component into `count` finer parts by re-running NMF
-// on just its audio (no HPSS — it already belongs to one stream). The parts sum
-// back to the input, so a seamless parent stays seamless.
-export function splitComponent(
-  channels: Float32Array[],
-  sampleRate: number,
-  kind: PartKind,
-  count: number,
-  opts: SplitOptions,
-  onProgress?: (fraction: number, stage: string) => void,
-): SeparationResult {
-  onProgress?.(0.05, 'Analyzing part');
+export interface SplitInput {
+  channels: Float32Array[];
+  sampleRate: number;
+  bars: number;
+  stream: Stream;
+  count: number;
+  /** Power of the whole loop, so shares stay comparable with sibling layers. */
+  totalPower: number;
+}
+
+/**
+ * Break one layer into `count` finer layers: NMF on the layer itself (no HPSS),
+ * best of three random restarts by KL divergence. The pieces sum back to the
+ * layer, so the loop is still conserved.
+ */
+export function splitLayer(input: SplitInput, progress: Progress = () => {}): LayerData[] {
+  const { channels, sampleRate, bars, count } = input;
+  const length = channels[0].length;
+  const pad = Math.min(2 * FFT, length);
+  const stfts = circularStfts(channels, pad);
   const mono = downmix(channels);
-  const sMono = stft(mono, opts.fftSize, opts.hop);
-  const mag = magnitude(sMono);
-  const ones = new Float32Array(mag.length).fill(1);
+  const monoStft = channels.length === 1 ? stfts[0] : stft(circularPad(mono, pad), FFT, HOP);
+  const mag = magnitude(monoStft);
+  const { frames, bins } = monoStft;
+  const map = bandMap(bins, sampleRate, FFT);
+  const V = bandMatrix(mag, null, frames, bins, map);
 
-  const masks = streamMasks(mag, ones, sMono.frames, sMono.bins, count, false, opts.iterations, 1, (frac) =>
-    onProgress?.(0.1 + 0.85 * frac, 'Splitting part'),
-  );
-
-  const stfts = channelStfts(channels, sMono, opts.fftSize, opts.hop);
-  const targetLength = mono.length;
-  const components = masks.map((m) => renderComponent(stfts, m, kind, targetLength, sampleRate));
-  onProgress?.(1, 'Done');
-
-  components.sort((a, b) => b.energy - a.energy);
-  return { components, sampleRate };
+  let best: NmfResult | null = null;
+  const seeds = [3, 17, 41];
+  seeds.forEach((seed, i) => {
+    const fit = nmf(V, map.count, frames, count, {
+      iterations: ITERATIONS,
+      seed,
+      onProgress: (f) => progress(0.05 + 0.8 * ((i + f) / seeds.length), 'Splitting layer'),
+    });
+    if (!best || fit.divergence < best.divergence) best = fit;
+  });
+  const ones = new Float32Array(frames * bins).fill(1);
+  const groups = Array.from({ length: count }, (_, k) => [k]);
+  const masks = groupMasks(best!, groups, ones, frames, bins, map);
+  progress(0.9, 'Rendering layers');
+  const layers = masks.map((m) => describeLayer(renderLayer(stfts, m, pad, length), input.stream, sampleRate, bars, input.totalPower));
+  progress(1, 'Done');
+  return sortLayers(layers);
 }

@@ -1,229 +1,380 @@
-// Tempo / beat analysis used to auto-suggest crops and beat-sync loops.
+// Beat grid analysis: tempo to a hundredth of a BPM, beat phase, and downbeat.
 //
-// Pipeline: STFT magnitude → spectral-flux onset envelope → autocorrelation for
-// the dominant beat period (with a log-Gaussian prior to tame octave errors) →
-// beat phase and downbeat (assuming 4/4) → a crop that spans whole bars and
-// loops cleanly. Everything is derived from the mono analysis signal.
+// 1. Onset strength: log-compressed spectral flux (plus a low and a mid band).
+// 2. Coarse tempo: autocorrelation of the onset curve with a log-tempo prior,
+//    refined to a fractional lag by parabolic interpolation.
+// 3. Fine tempo: fold the onset curve onto the beat cycle for candidate tempi
+//    in ±1.5 % around the coarse estimate (0.01 BPM steps) and keep the tempo
+//    whose folded histogram is sharpest. Over a whole track this pins tempo far
+//    tighter than any single lag can, which matters: a 0.2 % tempo error drifts
+//    a full 16th note over 16 bars.
+// 4. Integer snap: produced music sits on whole BPMs; take the nearest integer
+//    when it fits essentially as well.
+// 5. Phase: the peak of the folded histogram.
+// 6. Downbeat: of the four beat positions, the one where harmony changes most,
+//    where the backbeat (claps on 2 & 4) implies, and where low-end hits land.
 
 import { stft, magnitude } from './stft';
+import { chromagram } from './key';
 
-// Analysis resolution for onset detection. Smaller hop than the separation
-// pipeline so transients land on distinct frames.
-const ANALYSIS_FFT = 1024;
-const ANALYSIS_HOP = 256;
-
-// Plausible tempo search range. Octave folding is handled by the prior below.
-const MIN_BPM = 60;
-const MAX_BPM = 200;
-// The prior is a Gaussian in log-tempo space, centred here, biasing the pick
-// toward everyday tempos so a half/double-time peak doesn't win outright.
-const PRIOR_CENTER_BPM = 124;
-const PRIOR_WIDTH_OCT = 0.9;
-
-const BEATS_PER_BAR = 4;
-
-export interface TempoResult {
+export interface Grid {
   bpm: number;
-  /** Seconds per beat. */
-  beatPeriod: number;
-  /** Seconds per bar (BEATS_PER_BAR · beatPeriod). */
-  barLength: number;
+  /** Time of the first downbeat, in [0, barLength). */
+  downbeat: number;
   beatsPerBar: number;
-  /** Seconds to the first detected beat. */
-  firstBeat: number;
-  /** Seconds to the first detected downbeat (bar start). */
-  firstDownbeat: number;
-  /** Normalized autocorrelation strength at the chosen lag, 0..1-ish. */
+  /** 0..1 — how clearly the beat stood out. */
   confidence: number;
 }
 
-export interface CropSuggestion {
-  start: number;
-  end: number;
-  bars: number;
+export function beatLength(g: Pick<Grid, 'bpm'>): number {
+  return 60 / g.bpm;
 }
 
-export interface TempoAnalysis {
-  tempo: TempoResult;
-  suggestion: CropSuggestion;
+export function barLength(g: Pick<Grid, 'bpm' | 'beatsPerBar'>): number {
+  return (g.beatsPerBar * 60) / g.bpm;
 }
 
-// Spectral-flux onset envelope: per-frame sum of positive magnitude increases,
-// on a lightly compressed spectrum. Returns one value per STFT frame.
-function onsetEnvelope(mag: Float32Array, frames: number, bins: number): Float32Array {
-  const env = new Float32Array(frames);
-  for (let t = 1; t < frames; t++) {
-    let flux = 0;
-    const cur = t * bins;
-    const prev = (t - 1) * bins;
-    for (let b = 0; b < bins; b++) {
-      const d = Math.log1p(mag[cur + b]) - Math.log1p(mag[prev + b]);
-      if (d > 0) flux += d;
+export function barTime(g: Grid, bar: number): number {
+  return g.downbeat + bar * barLength(g);
+}
+
+const MIN_BPM = 70;
+const MAX_BPM = 190;
+const PRIOR_BPM = 122;
+const PRIOR_OCT = 0.8;
+const PHASE_BINS = 96;
+
+export interface OnsetCurves {
+  all: Float32Array;
+  /** Sub-bass energy (< 120 Hz) per frame — kicks are the loudest low hits. */
+  sub: Float32Array;
+  low: Float32Array;
+  mid: Float32Array;
+  frameRate: number;
+  /** Seconds from a frame index to the onset time it represents. */
+  latency: number;
+  hop: number;
+}
+
+export function onsetCurves(signal: Float32Array, sampleRate: number): OnsetCurves {
+  const fftSize = 1024;
+  const hop = Math.max(64, Math.round(sampleRate / 172.265625));
+  const s = stft(signal, fftSize, hop);
+  const mag = magnitude(s);
+  const { frames, bins } = s;
+  const binHz = sampleRate / fftSize;
+  const lowTop = Math.ceil(150 / binHz);
+  const midLo = Math.floor(1000 / binHz);
+  const midHi = Math.ceil(5000 / binHz);
+  const all = new Float32Array(frames);
+  const low = new Float32Array(frames);
+  const mid = new Float32Array(frames);
+  const sub = new Float32Array(frames);
+  const subTop = Math.ceil(120 / binHz);
+  const prev = new Float32Array(bins);
+  for (let t = 0; t < frames; t++) {
+    const row = t * bins;
+    let fa = 0;
+    let fl = 0;
+    let fm = 0;
+    let e = 0;
+    for (let b = 1; b <= subTop; b++) e += mag[row + b] * mag[row + b];
+    sub[t] = e;
+    for (let b = 1; b < bins; b++) {
+      const v = Math.log1p(20 * mag[row + b]);
+      const d = v - prev[b];
+      prev[b] = v;
+      if (t === 0 || d <= 0) continue;
+      fa += d;
+      if (b <= lowTop) fl += d;
+      if (b >= midLo && b <= midHi) fm += d;
     }
-    env[t] = flux;
+    all[t] = fa;
+    low[t] = fl;
+    mid[t] = fm;
   }
-  // High-pass the envelope by subtracting a local moving average, then clip to
-  // positive — this removes slow loudness drift and sharpens beat pulses.
-  const win = 16;
-  const smoothed = new Float32Array(frames);
-  let acc = 0;
-  for (let t = 0; t < frames; t++) {
-    acc += env[t];
-    if (t >= win) acc -= env[t - win];
-    smoothed[t] = acc / Math.min(t + 1, win);
-  }
-  for (let t = 0; t < frames; t++) {
-    const v = env[t] - smoothed[t];
-    env[t] = v > 0 ? v : 0;
-  }
-  return env;
+  const frameRate = sampleRate / hop;
+  for (const c of [all, low, mid]) highpass(c, Math.round(frameRate * 0.4));
+  // Measured on synthetic material with known onsets: a flux peak lands about
+  // 0.58 windows after the frame start (log compression reacts early).
+  return { all, sub, low, mid, frameRate, latency: (fftSize * 0.58) / sampleRate, hop };
 }
 
-// Autocorrelation of the onset envelope across the lag range implied by the
-// tempo bounds, weighted by a log-tempo prior. Returns the best lag in frames.
-function bestLag(env: Float32Array, frameRate: number): { lag: number; confidence: number } {
-  const minLag = Math.max(1, Math.round((frameRate * 60) / MAX_BPM));
-  const maxLag = Math.round((frameRate * 60) / MIN_BPM);
+/** Subtract a centred moving average and half-wave rectify. */
+function highpass(c: Float32Array, win: number): void {
+  const n = c.length;
+  const prefix = new Float64Array(n + 1);
+  for (let i = 0; i < n; i++) prefix[i + 1] = prefix[i] + c[i];
+  const h = win >> 1;
+  const out = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    const a = Math.max(0, i - h);
+    const b = Math.min(n, i + h + 1);
+    const v = c[i] - (prefix[b] - prefix[a]) / (b - a);
+    out[i] = v > 0 ? v : 0;
+  }
+  c.set(out);
+}
 
-  let energy = 0;
-  for (let t = 0; t < env.length; t++) energy += env[t] * env[t];
-  energy = energy || 1;
-
+function coarseTempo(env: Float32Array, frameRate: number): { bpm: number; strength: number } {
+  const minLag = Math.floor((frameRate * 60) / MAX_BPM);
+  const maxLag = Math.ceil((frameRate * 60) / MIN_BPM);
+  const n = env.length;
+  let e0 = 0;
+  for (let t = 0; t < n; t++) e0 += env[t] * env[t];
+  e0 = e0 || 1;
+  const ac = new Float32Array(2 * maxLag + 2);
+  for (let lag = minLag; lag < ac.length; lag++) {
+    let s = 0;
+    for (let t = lag; t < n; t++) s += env[t] * env[t - lag];
+    ac[lag] = s / e0;
+  }
   let best = minLag;
   let bestScore = -Infinity;
-  let bestRaw = 0;
   for (let lag = minLag; lag <= maxLag; lag++) {
-    let ac = 0;
-    for (let t = lag; t < env.length; t++) ac += env[t] * env[t - lag];
     const bpm = (frameRate * 60) / lag;
-    const oct = Math.log2(bpm / PRIOR_CENTER_BPM);
-    const prior = Math.exp(-0.5 * (oct * oct) / (PRIOR_WIDTH_OCT * PRIOR_WIDTH_OCT));
-    const score = (ac / energy) * prior;
+    const oct = Math.log2(bpm / PRIOR_BPM);
+    const prior = Math.exp(-0.5 * (oct / PRIOR_OCT) ** 2);
+    // Reward lags whose double is also periodic (bars are made of beats).
+    const score = (ac[lag] + 0.5 * ac[2 * lag]) * prior;
     if (score > bestScore) {
       bestScore = score;
       best = lag;
-      bestRaw = ac / energy;
     }
   }
-  return { lag: best, confidence: Math.min(1, bestRaw) };
+  const y0 = ac[best - 1] ?? ac[best];
+  const y1 = ac[best];
+  const y2 = ac[best + 1] ?? ac[best];
+  const den = y0 - 2 * y1 + y2;
+  const delta = den !== 0 ? Math.max(-0.5, Math.min(0.5, (0.5 * (y0 - y2)) / den)) : 0;
+  return { bpm: (frameRate * 60) / (best + delta), strength: Math.max(0, Math.min(1, y1)) };
 }
 
-// Given the beat period, fold the envelope over one period to find the phase
-// (which offset the beats sit on), then over a bar to find the downbeat.
-function findPhase(
-  env: Float32Array,
-  lag: number,
-): { firstBeatFrame: number; firstDownbeatFrame: number } {
-  const phaseScore = new Float32Array(lag);
-  for (let t = 0; t < env.length; t++) phaseScore[t % lag] += env[t];
-  let beatPhase = 0;
-  for (let p = 1; p < lag; p++) if (phaseScore[p] > phaseScore[beatPhase]) beatPhase = p;
-
-  // Among the BEATS_PER_BAR candidate beats, the loudest on average is the
-  // downbeat. Sum onset strength at each beat position modulo the bar.
-  const barScore = new Float32Array(BEATS_PER_BAR);
-  const barCount = new Float32Array(BEATS_PER_BAR);
-  let beatIndex = 0;
-  for (let frame = beatPhase; frame < env.length; frame += lag) {
-    const slot = beatIndex % BEATS_PER_BAR;
-    // Look at the strongest envelope value in a small neighbourhood of the beat.
-    let peak = 0;
-    for (let d = -1; d <= 1; d++) {
-      const f = frame + d;
-      if (f >= 0 && f < env.length && env[f] > peak) peak = env[f];
-    }
-    barScore[slot] += peak;
-    barCount[slot] += 1;
-    beatIndex++;
+/** Fold the onset curve onto one beat cycle at `bpm`; returns the circular histogram. */
+function foldPhase(env: Float32Array, frameRate: number, bpm: number): Float32Array {
+  const hist = new Float32Array(PHASE_BINS);
+  const beatsPerFrame = bpm / 60 / frameRate;
+  for (let t = 0; t < env.length; t++) {
+    const v = env[t];
+    if (v === 0) continue;
+    const p = t * beatsPerFrame;
+    const bin = Math.floor((p - Math.floor(p)) * PHASE_BINS) % PHASE_BINS;
+    hist[bin] += v;
   }
-  let downbeatSlot = 0;
-  for (let b = 1; b < BEATS_PER_BAR; b++) {
-    const avg = barScore[b] / Math.max(1, barCount[b]);
-    const bestAvg = barScore[downbeatSlot] / Math.max(1, barCount[downbeatSlot]);
-    if (avg > bestAvg) downbeatSlot = b;
+  // Circular smoothing over ±2 bins (~±4 % of a beat).
+  const sm = new Float32Array(PHASE_BINS);
+  for (let i = 0; i < PHASE_BINS; i++) {
+    let s = 0;
+    for (let d = -2; d <= 2; d++) s += hist[(i + d + PHASE_BINS) % PHASE_BINS] * (3 - Math.abs(d));
+    sm[i] = s;
   }
-  return { firstBeatFrame: beatPhase, firstDownbeatFrame: beatPhase + downbeatSlot * lag };
+  return sm;
 }
 
-// Pick a whole-bar crop that loops cleanly: starts on the first downbeat and
-// spans the largest power-of-two bar count (capped at 8) that fits the limit.
-function suggestCrop(tempo: TempoResult, duration: number, maxSeconds: number): CropSuggestion {
-  const { barLength, firstDownbeat } = tempo;
-  const usable = Math.min(maxSeconds, duration);
-  const maxBars = Math.max(1, Math.floor(usable / barLength));
-  let bars = 1;
-  for (const candidate of [8, 4, 2, 1]) {
-    if (candidate <= maxBars) {
-      bars = candidate;
-      break;
+function sharpness(hist: Float32Array): { score: number; peak: number } {
+  let max = 0;
+  let peak = 0;
+  let sum = 0;
+  for (let i = 0; i < hist.length; i++) {
+    sum += hist[i];
+    if (hist[i] > max) {
+      max = hist[i];
+      peak = i;
     }
   }
-  let start = firstDownbeat;
-  let end = start + bars * barLength;
-  // Slide back inside the track if the window runs past the end.
-  if (end > duration) {
-    start = Math.max(0, duration - bars * barLength);
-    end = Math.min(duration, start + bars * barLength);
-  }
-  return { start, end, bars };
+  return { score: sum > 0 ? max / sum : 0, peak };
 }
 
-// Full tempo analysis. `signal` is mono; only the first `maxAnalysisSeconds`
-// are inspected so long tracks stay fast (tempo is stable across a track).
-export function analyzeTempo(
+function refineTempo(env: Float32Array, frameRate: number, bpm0: number): { bpm: number; score: number } {
+  let best = bpm0;
+  let bestScore = -Infinity;
+  const lo = bpm0 * 0.985;
+  const hi = bpm0 * 1.015;
+  for (let bpm = lo; bpm <= hi; bpm += 0.01) {
+    const { score } = sharpness(foldPhase(env, frameRate, bpm));
+    if (score > bestScore) {
+      bestScore = score;
+      best = bpm;
+    }
+  }
+  // Second pass at 0.001 BPM around the winner.
+  for (let bpm = best - 0.012; bpm <= best + 0.012; bpm += 0.001) {
+    const { score } = sharpness(foldPhase(env, frameRate, bpm));
+    if (score > bestScore) {
+      bestScore = score;
+      best = bpm;
+    }
+  }
+  const rounded = Math.round(best);
+  if (Math.abs(best - rounded) < 0.12) {
+    const { score } = sharpness(foldPhase(env, frameRate, rounded));
+    if (score >= bestScore * 0.97) return { bpm: rounded, score };
+  }
+  return { bpm: Math.round(best * 1000) / 1000, score: bestScore };
+}
+
+function phaseOf(env: Float32Array, frameRate: number, bpm: number): number {
+  const hist = foldPhase(env, frameRate, bpm);
+  const { peak } = sharpness(hist);
+  const y0 = hist[(peak - 1 + PHASE_BINS) % PHASE_BINS];
+  const y1 = hist[peak];
+  const y2 = hist[(peak + 1) % PHASE_BINS];
+  const den = y0 - 2 * y1 + y2;
+  const delta = den !== 0 ? Math.max(-0.5, Math.min(0.5, (0.5 * (y0 - y2)) / den)) : 0;
+  return ((peak + delta + 0.5) / PHASE_BINS) % 1; // fraction of a beat
+}
+
+function sampleAt(c: Float32Array, frame: number, radius: number): number {
+  let m = 0;
+  const a = Math.max(0, Math.floor(frame - radius));
+  const b = Math.min(c.length - 1, Math.ceil(frame + radius));
+  for (let i = a; i <= b; i++) if (c[i] > m) m = c[i];
+  return m;
+}
+
+function zscore(v: number[]): number[] {
+  const m = v.reduce((a, b) => a + b, 0) / v.length;
+  const sd = Math.sqrt(v.reduce((a, b) => a + (b - m) ** 2, 0) / v.length) || 1;
+  return v.map((x) => (x - m) / sd);
+}
+
+/** Pick which of the beatsPerBar beat positions is the downbeat. */
+function downbeatSlot(
   signal: Float32Array,
   sampleRate: number,
-  maxCropSeconds: number,
-  maxAnalysisSeconds = 60,
-): TempoAnalysis {
-  const duration = signal.length / sampleRate;
-  const clip =
-    signal.length > maxAnalysisSeconds * sampleRate
-      ? signal.subarray(0, Math.floor(maxAnalysisSeconds * sampleRate))
-      : signal;
+  curves: OnsetCurves,
+  firstBeat: number,
+  beat: number,
+  beatsPerBar: number,
+): number {
+  const { low, mid, frameRate, latency } = curves;
+  const nBeats = Math.floor((signal.length / sampleRate - firstBeat) / beat);
+  if (nBeats < beatsPerBar * 2) return 0;
 
-  const s = stft(clip, ANALYSIS_FFT, ANALYSIS_HOP);
-  const mag = magnitude(s);
-  const env = onsetEnvelope(mag, s.frames, s.bins);
-  const frameRate = sampleRate / ANALYSIS_HOP;
+  // Per-beat chroma for harmonic-change detection.
+  const fftSize = sampleRate > 60000 ? 8192 : 4096;
+  const hop = fftSize / 2;
+  const s = stft(signal, fftSize, hop);
+  const ch = chromagram(magnitude(s), s.frames, s.bins, sampleRate, fftSize, 50, 2000);
+  const beatChroma: Float32Array[] = [];
+  for (let k = 0; k < nBeats; k++) {
+    const t0 = firstBeat + k * beat;
+    const a = Math.max(0, Math.floor((t0 * sampleRate) / hop));
+    const b = Math.min(s.frames - 1, Math.floor(((t0 + beat) * sampleRate - fftSize) / hop));
+    const v = new Float32Array(12);
+    for (let f = a; f <= b; f++) for (let i = 0; i < 12; i++) v[i] += ch[f * 12 + i];
+    beatChroma.push(v);
+  }
+  const change = beatChroma.map((v, k) => {
+    if (k === 0) return 0;
+    const u = beatChroma[k - 1];
+    let dot = 0;
+    let nu = 0;
+    let nv = 0;
+    for (let i = 0; i < 12; i++) {
+      dot += u[i] * v[i];
+      nu += u[i] * u[i];
+      nv += v[i] * v[i];
+    }
+    const d = Math.sqrt(nu * nv);
+    return d > 0 ? 1 - dot / d : 0;
+  });
 
-  const { lag, confidence } = bestLag(env, frameRate);
-  const beatPeriod = lag / frameRate;
-  const bpm = 60 / beatPeriod;
-  const { firstBeatFrame, firstDownbeatFrame } = findPhase(env, lag);
-
-  const tempo: TempoResult = {
-    bpm,
-    beatPeriod,
-    barLength: BEATS_PER_BAR * beatPeriod,
-    beatsPerBar: BEATS_PER_BAR,
-    firstBeat: (firstBeatFrame * ANALYSIS_HOP) / sampleRate,
-    firstDownbeat: (firstDownbeatFrame * ANALYSIS_HOP) / sampleRate,
-    confidence,
-  };
-
-  return { tempo, suggestion: suggestCrop(tempo, duration, maxCropSeconds) };
+  const H = new Array(beatsPerBar).fill(0);
+  const M = new Array(beatsPerBar).fill(0);
+  const L = new Array(beatsPerBar).fill(0);
+  const C = new Array(beatsPerBar).fill(0);
+  for (let k = 0; k < nBeats; k++) {
+    const slot = k % beatsPerBar;
+    const frame = ((firstBeat + k * beat - latency) * frameRate);
+    H[slot] += change[k];
+    M[slot] += sampleAt(mid, frame, 3);
+    L[slot] += sampleAt(low, frame, 3);
+    C[slot] += 1;
+  }
+  for (let i = 0; i < beatsPerBar; i++) {
+    H[i] /= C[i] || 1;
+    M[i] /= C[i] || 1;
+    L[i] /= C[i] || 1;
+  }
+  const backbeat = Array.from({ length: beatsPerBar }, (_, s0) => {
+    if (beatsPerBar !== 4) return 0;
+    return M[(s0 + 1) % 4] + M[(s0 + 3) % 4] - M[s0] - M[(s0 + 2) % 4];
+  });
+  const h = zscore(H);
+  const b = zscore(backbeat);
+  const l = zscore(L);
+  let best = 0;
+  let bestScore = -Infinity;
+  for (let s0 = 0; s0 < beatsPerBar; s0++) {
+    const score = 1.0 * h[s0] + 0.6 * b[s0] + 0.35 * l[s0];
+    if (score > bestScore) {
+      bestScore = score;
+      best = s0;
+    }
+  }
+  return best;
 }
 
-// Snap an arbitrary [start, end] selection to the beat grid: start moves to the
-// nearest beat, length to the nearest whole number of bars (≥ 1). Used so a
-// hand-dragged crop still trims to a seamless loop.
-export function snapToBars(
-  tempo: TempoResult,
-  start: number,
-  end: number,
-  duration: number,
-  maxSeconds: number,
-): { start: number; end: number; bars: number } {
-  const { beatPeriod, barLength, firstBeat } = tempo;
-  const beatIndex = Math.round((start - firstBeat) / beatPeriod);
-  let snappedStart = firstBeat + beatIndex * beatPeriod;
-  if (snappedStart < 0) snappedStart += beatPeriod * Math.ceil(-snappedStart / beatPeriod);
+/** Evidence that beats sit at `phase` (fraction of a beat): peak sub-bass level just after. */
+function halfBeatScore(c: OnsetCurves, bpm: number, phase: number): number {
+  const beatFrames = (60 / bpm) * c.frameRate;
+  const look = Math.max(1, Math.round(0.06 * c.frameRate));
+  const lat = c.latency * c.frameRate;
+  let sub = 0;
+  let n = 0;
+  for (let f = phase * beatFrames - lat; f < c.sub.length - look; f += beatFrames) {
+    if (f < 0) continue;
+    const i0 = Math.round(f);
+    let m = 0;
+    for (let i = i0; i < i0 + look; i++) if (c.sub[i] > m) m = c.sub[i];
+    sub += m;
+    n++;
+  }
+  return n ? sub / n : 0;
+}
 
-  const maxBars = Math.max(1, Math.floor(Math.min(maxSeconds, duration - snappedStart) / barLength));
-  let bars = Math.max(1, Math.round((end - start) / barLength));
-  bars = Math.min(bars, maxBars);
-  const snappedEnd = snappedStart + bars * barLength;
+/** all / mean(all) + w · low / mean(low) */
+function blend(all: Float32Array, low: Float32Array, w: number): Float32Array {
+  let ma = 0;
+  let ml = 0;
+  for (let i = 0; i < all.length; i++) {
+    ma += all[i];
+    ml += low[i];
+  }
+  ma = ma / all.length || 1;
+  ml = ml / low.length || 1;
+  const out = new Float32Array(all.length);
+  for (let i = 0; i < all.length; i++) out[i] = all[i] / ma + (w * low[i]) / ml;
+  return out;
+}
 
-  return { start: snappedStart, end: snappedEnd, bars };
+export interface TempoOptions {
+  maxSeconds?: number;
+  beatsPerBar?: number;
+}
+
+export function analyzeGrid(signal: Float32Array, sampleRate: number, opts: TempoOptions = {}): Grid {
+  const beatsPerBar = opts.beatsPerBar ?? 4;
+  const maxSeconds = opts.maxSeconds ?? 240;
+  const clip = signal.length > maxSeconds * sampleRate ? signal.subarray(0, Math.floor(maxSeconds * sampleRate)) : signal;
+  const curves = onsetCurves(clip, sampleRate);
+  const { all, frameRate, latency } = curves;
+
+  const coarse = coarseTempo(all, frameRate);
+  const { bpm } = refineTempo(all, frameRate, coarse.bpm);
+  const beat = 60 / bpm;
+  // Phase leans on the low band: beats are where the kicks are, while the
+  // broadband curve is often dominated by off-beat hats.
+  let phase = phaseOf(blend(all, curves.low, 2), frameRate, bpm);
+  // The classic ambiguity is half a beat (kick vs. off-beat bass / hats).
+  // Settle it on sub-bass level: the kick is the loudest low hit, on the beat.
+  if (halfBeatScore(curves, bpm, phase + 0.5) > halfBeatScore(curves, bpm, phase)) phase = (phase + 0.5) % 1;
+  let firstBeat = phase * beat + latency;
+  firstBeat = ((firstBeat % beat) + beat) % beat;
+
+  const slot = downbeatSlot(clip, sampleRate, curves, firstBeat, beat, beatsPerBar);
+  const bar = beat * beatsPerBar;
+  const downbeat = (((firstBeat + slot * beat) % bar) + bar) % bar;
+  return { bpm, downbeat, beatsPerBar, confidence: coarse.strength };
 }

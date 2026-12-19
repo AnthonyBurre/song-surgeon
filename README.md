@@ -1,76 +1,66 @@
 # Song Surgeon
 
-A static web app that pulls a track apart into independent, repeating signals you
-can solo, loop, and download. Drop in an audio file, crop a segment, choose how
-many parts to extract, and the app decomposes the segment client-side — no server,
-no upload. Built to deploy on GitHub Pages.
+Split two songs into **loop rings**, line up the layers that mirror each other,
+and stitch a tempo- and key-matched transition — entirely in the browser.
+
+1. **Choose a loop** in each song. The beat grid, key and a good starting
+   phrase are found for you; drag the loop, stretch it, or click a bar.
+2. **Split it into rings.** The loop is pulled apart into its layers — kick,
+   snare, hats, bass, chords, lead — and every layer becomes a concentric ring:
+   one revolution is one loop, angle is time, thickness is amplitude, sub-bass
+   at the core and air at the rim. Click a ring to solo it, ⌥-click to mute,
+   click the hub to play. Split a layer further, merge layers back, rename them,
+   export them as 24-bit WAV stems.
+3. **Line them up.** Both keys sit on a Camelot wheel with the smallest
+   harmonic shift for B, and each layer of A is paired with its analogue in B.
+4. **Build the transition.** Classic shapes (bass swap, long blend, build &
+   drop) arrange every layer on a bar grid; move and trim clips, and give each
+   entry and exit a cut, an equal-power fade or a resonant filter sweep. The
+   tempo glides from A to B across the bridge. Every edit re-renders in the
+   background; play it with both platters spinning in sync, or export the
+   preview or the full mix.
+
+Hit **Try the demo** to watch the whole thing happen on two synthesised tracks.
 
 ## How it works
 
-Everything runs in the browser. The decomposition pipeline lives in `src/dsp/` and
-runs inside a Web Worker so the UI stays responsive.
+Everything is plain TypeScript with zero runtime dependencies. DSP runs in a
+pool of Web Workers (`src/worker`), so both decks process in parallel and the
+UI never blocks.
 
-1. **Decode & crop** — the file is decoded with the Web Audio API and downmixed to
-   mono for analysis. A draggable [wavesurfer.js](https://wavesurfer.xyz) region
-   selects the segment to process (capped at 20s to bound compute); the waveform can
-   be zoomed and scrolled to place the selection precisely. On load, a tempo pass
-   (`src/dsp/tempo.ts`) — onset-envelope spectral flux + autocorrelation — estimates
-   the BPM and bar length, and auto-proposes a whole-bar crop that loops cleanly. With
-   **snap to bars** on, the selection snaps to the bar grid live as you drag or resize
-   it, and each component gets a short wrap-around crossfade (`src/dsp/loop.ts`) so it
-   repeats without a click.
-2. **STFT** — a short-time Fourier transform (`src/dsp/stft.ts`) produces a complex
-   spectrogram. A hand-rolled radix-2 FFT (`src/dsp/fft.ts`) does the transform.
-3. **HPSS** — harmonic/percussive source separation by median filtering
-   (`src/dsp/hpss.ts`, Fitzgerald 2010) splits the spectrogram into a percussive
-   stream (broadband, transient) and a harmonic stream (tonal, sustained) via
-   complementary soft masks.
-4. **NMF** — non-negative matrix factorization with KL-divergence multiplicative
-   updates (`src/dsp/nmf.ts`) factors each stream into components. Each component is a
-   recurring spectral template × an activation pattern over time — i.e. a candidate
-   loop. By default the part count is chosen automatically: each stream is
-   over-segmented, then near-duplicate components are merged and tiny ones folded away
-   (`src/dsp/separate.ts`), leaning conservative. You can override with exact counts
-   under **Advanced**, **Split** any resulting part to break it down further (which
-   re-runs NMF on just that part's audio), or tick two parts and **Combine** them into
-   one (which just sums their audio).
-5. **Reconstruction** — each component becomes a soft mask over the *original*
-   complex STFT and is inverted back to audio (`reconstruct` / `istft`). The masks
-   sum to ~1, so the parts add back up to the original segment. The mono-derived mask
-   is applied to each input channel independently, so a stereo source yields stereo
-   stems that keep their original image.
+| Stage | Where | What |
+|---|---|---|
+| Beat grid | [`dsp/tempo.ts`](src/dsp/tempo.ts) | Log spectral-flux onsets → autocorrelation with a log-tempo prior → a phase-histogram search pins tempo to 0.001 BPM (with integer snap). Half-beat ambiguity is settled on sub-bass level; the downbeat comes from harmonic change, the backbeat and the kick. |
+| Key | [`dsp/key.ts`](src/dsp/key.ts) | Sustain-filtered chromagram scored against Krumhansl–Kessler and Temperley profiles; Camelot codes, compatibility and the smallest compatible shift. |
+| Layers | [`dsp/separate.ts`](src/dsp/separate.ts) | The loop is analysed *as a cycle* (padded with its own wrap-around). HPSS splits drums from tones; KL-NMF on a log-frequency band axis factorises each. A score-informed component (activation pinned to the kick's envelope) hands the kick's boom back to the kick; tonal tails that ring after a drum join it; rhythmic fingerprints on the bar grid group the rest into instruments. Soft masks sum to one, so the layers add back to the loop exactly. |
+| Rings | [`ui/platter.ts`](src/ui/platter.ts) | Canvas renderer: pre-rendered lit/dim rings, a conic-gradient comet tail behind the sweep arm, per-ring live level from analysers, a split animation that grows the layers out of the source ring. |
+| Matching | [`dsp/match.ts`](src/dsp/match.ts) | Role + 24-band timbre + 16-step rhythm (drums) or key-shifted chroma (tones), matched greedily. |
+| Conform | [`dsp/stretch.ts`](src/dsp/stretch.ts), [`dsp/conform.ts`](src/dsp/conform.ts) | Phase vocoder with identity phase locking, transient phase reset and stereo-coherent phase, driven by an arbitrary time map; windowed-sinc resampling for pitch. Loops are conformed circularly so they stay seamless. |
+| Mixdown | [`dsp/mixdown.ts`](src/dsp/mixdown.ts) | Lanes phase-locked to each song's bar grid, fades and RBJ filter sweeps, the whole bridge warped through a tempo ramp ([`dsp/timeline.ts`](src/dsp/timeline.ts)), junction crossfades, and a look-ahead limiter. |
 
-Each tonal part is also labelled with an estimated musical key — a chroma
-(pitch-class profile) correlated against the Krumhansl–Kessler key profiles
-(`src/dsp/pitch.ts`); percussive/atonal parts are left unlabelled.
-
-The result is a set of stems played in sync (`src/ui/playback.ts`) with per-part
-solo/mute/loop and (mono or stereo) WAV download.
+Separation quality is regression-tested against the demo tracks' true synth
+stems ([`dsp/music.test.ts`](src/dsp/music.test.ts)): the drum layers correlate
+above 0.75 with the real clap and hats, the kick above 0.6.
 
 ## What it can and can't do
 
-Once loops are summed into a mix (and especially after mastering), perfect recovery
-is mathematically impossible — this produces a useful *approximation*. It works best
-on short, clearly loop-based segments. A single drum loop may split across
-components, and results depend on the chosen part counts.
+Pulling a finished mix apart is approximate: drums separate cleanly, tonal
+instruments that share a register and rhythm can land in the same ring. Split
+and merge are there to fix that by hand. The beat grid assumes a steady 4/4
+pulse (fix the BPM or downbeat with the grid tools if it's wrong).
 
 ## Develop
 
 ```bash
 npm install
 npm run dev      # Vite dev server
-npm test         # DSP unit tests (FFT round-trip, STFT, NMF, conservation)
+npm test         # DSP + export tests
 npm run build    # typecheck + production build to dist/
+npm run preview  # serve the production build at /song-surgeon/
 ```
 
 ## Deploy
 
-Pushing to `main` triggers `.github/workflows/deploy.yml`, which builds and
-publishes `dist/` to GitHub Pages. The production build uses the base path
-`/song-surgeon/` (see `vite.config.ts`) — adjust if the repo name differs, and
-enable Pages → "GitHub Actions" in the repo settings.
-
-## Roadmap
-
-See [ROADMAP.md](ROADMAP.md) for next steps, the feature backlog, and the tuning knobs
-(the parameters you can refine to improve separation quality).
+Pushing to `main` runs `.github/workflows/deploy.yml`, which builds and
+publishes `dist/` to GitHub Pages under `/song-surgeon/` (see
+`vite.config.ts`).
