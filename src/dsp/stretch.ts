@@ -1,126 +1,192 @@
-// Independent time-stretching and pitch-shifting via a phase vocoder, built on
-// the project's own STFT/FFT. Time-stretch changes duration while preserving
-// pitch; pitch-shift changes pitch while preserving duration (stretch + resample).
-// Used to "conform" one song's tempo and key to a transition's target so loops
-// line up rhythmically and harmonically.
+// Phase-vocoder time stretching with identity phase locking, transient phase
+// reset, stereo-coherent phase, and an arbitrary time map.
+//
+// The synthesis hop is fixed; every output frame asks the time map which input
+// position it should read, so constant ratios, tempo ramps and exact target
+// lengths all fall out of the same loop — no "stretch then resample to fix the
+// length" step, and no pitch error from rounding the hop.
+//
+//  • Identity phase locking (Laroche & Dolson 1999): only spectral peaks get
+//    phase-propagated; the bins around each peak keep their original phase
+//    offset from it. This removes most of the classic "phasiness".
+//  • Transient reset: on a sharp onset the synthesis phase snaps back to the
+//    analysis phase above ~150 Hz, so drum hits stay crisp instead of smeared.
+//  • Stereo: phase decisions are made on the mid signal and the same rotation is
+//    applied to every channel, so the stereo image doesn't wander.
 
 import { fft } from './fft';
-import { stft, hann } from './stft';
+import { hann } from './stft';
 
-const TWO_PI = 2 * Math.PI;
-const DEFAULT_FFT = 2048;
+const N = 2048;
+const HS = N / 4;
+const TWO_PI = Math.PI * 2;
 
-// Phase-vocoder time-stretch. `ratio` > 1 lengthens (slows down) and < 1 shortens
-// (speeds up); pitch is preserved. Analysis hop is fftSize/4 (clean Hann overlap);
-// the synthesis hop is scaled by `ratio` and per-bin phase is propagated from the
-// instantaneous frequency so partials stay coherent.
-export function timeStretch(signal: Float32Array, ratio: number, fftSize = DEFAULT_FFT): Float32Array {
-  if (!(ratio > 0)) return signal.slice();
-  if (Math.abs(ratio - 1) < 1e-6 || signal.length < fftSize) return signal.slice();
+/** Maps an output sample position to an input sample position. */
+export type TimeMap = (outSample: number) => number;
 
-  const Ha = Math.floor(fftSize / 4);
-  const Hs = Math.max(1, Math.round(Ha * ratio));
-  const s = stft(signal, fftSize, Ha);
-  const { re, im, frames, bins } = s;
-  const win = hann(fftSize);
+function principal(x: number): number {
+  return x - TWO_PI * Math.round(x / TWO_PI);
+}
 
-  const outLen = frames > 0 ? (frames - 1) * Hs + fftSize : 0;
-  const out = new Float32Array(outLen);
-  const norm = new Float32Array(outLen);
-  const synthPhase = new Float32Array(bins);
-  const prevPhase = new Float32Array(bins);
-  const fr = new Float32Array(fftSize);
-  const fi = new Float32Array(fftSize);
+export function stretchChannels(channels: Float32Array[], outLength: number, map: TimeMap): Float32Array[] {
+  const C = channels.length;
+  const inLen = channels[0]?.length ?? 0;
+  const out = Array.from({ length: C }, () => new Float32Array(outLength));
+  if (inLen === 0 || outLength === 0) return out;
 
-  for (let t = 0; t < frames; t++) {
-    const base = t * bins;
-    for (let b = 0; b < bins; b++) {
-      const reb = re[base + b];
-      const imb = im[base + b];
-      const mag = Math.hypot(reb, imb);
-      const phase = Math.atan2(imb, reb);
+  const win = hann(N);
+  const bins = N / 2 + 1;
+  const norm = new Float32Array(outLength);
+  const re = Array.from({ length: C }, () => new Float64Array(N));
+  const im = Array.from({ length: C }, () => new Float64Array(N));
+  const monoMag = new Float64Array(bins);
+  const monoPhase = new Float64Array(bins);
+  const prevPhase = new Float64Array(bins);
+  const synthPhase = new Float64Array(bins);
+  const prevLogMag = new Float64Array(bins);
+  const isPeak = new Uint8Array(bins);
+  const owner = new Int32Array(bins);
+  const resetBin = Math.round((150 * N) / 48000);
+  let prevPos = 0;
+  let fluxAvg = 0;
+  let first = true;
 
-      if (t === 0) {
-        synthPhase[b] = phase;
-      } else {
-        const omega = (TWO_PI * b) / fftSize; // rad / sample for this bin
-        let dphi = phase - prevPhase[b] - omega * Ha;
-        dphi -= TWO_PI * Math.round(dphi / TWO_PI); // principal value
-        const trueFreq = omega + dphi / Ha;
-        synthPhase[b] += trueFreq * Hs;
+  const mStart = -Math.ceil(N / HS);
+  const mEnd = Math.ceil(outLength / HS) + 1;
+  for (let m = mStart; m <= mEnd; m++) {
+    const centreOut = m * HS;
+    const pos = Math.round(map(centreOut) - N / 2);
+    const outStart = centreOut - N / 2;
+
+    // Analysis: window every channel, FFT.
+    for (let c = 0; c < C; c++) {
+      const src = channels[c];
+      const r = re[c];
+      const ii = im[c];
+      for (let i = 0; i < N; i++) {
+        const j = pos + i;
+        r[i] = j >= 0 && j < inLen ? src[j] * win[i] : 0;
+        ii[i] = 0;
       }
-      prevPhase[b] = phase;
-      fr[b] = mag * Math.cos(synthPhase[b]);
-      fi[b] = mag * Math.sin(synthPhase[b]);
+      fft(r, ii);
     }
-    // Rebuild the Hermitian-symmetric upper half before the inverse FFT.
-    for (let b = bins; b < fftSize; b++) {
-      const m = fftSize - b;
-      fr[b] = fr[m];
-      fi[b] = -fi[m];
+
+    // Mid-signal magnitude / phase drive all phase decisions.
+    let flux = 0;
+    for (let b = 0; b < bins; b++) {
+      let sr = 0;
+      let si = 0;
+      for (let c = 0; c < C; c++) {
+        sr += re[c][b];
+        si += im[c][b];
+      }
+      const mag = Math.hypot(sr, si);
+      monoMag[b] = mag;
+      monoPhase[b] = Math.atan2(si, sr);
+      const lm = Math.log1p(mag);
+      if (b >= resetBin) {
+        const d = lm - prevLogMag[b];
+        if (d > 0) flux += d;
+      }
+      prevLogMag[b] = lm;
     }
-    fft(fr, fi, true);
-    const off = t * Hs;
-    for (let i = 0; i < fftSize; i++) {
-      out[off + i] += fr[i] * win[i];
-      norm[off + i] += win[i] * win[i];
+    const transient = !first && flux > 2.2 * fluxAvg && flux > 0.5 * bins * 0.02;
+    fluxAvg = first ? flux : 0.9 * fluxAvg + 0.1 * flux;
+
+    const ha = pos - prevPos;
+    if (first) {
+      for (let b = 0; b < bins; b++) synthPhase[b] = monoPhase[b];
+    } else {
+      // Peaks: local maxima over ±2 bins.
+      for (let b = 0; b < bins; b++) {
+        const v = monoMag[b];
+        isPeak[b] =
+          v > 1e-9 &&
+          (b < 1 || v >= monoMag[b - 1]) &&
+          (b < 2 || v >= monoMag[b - 2]) &&
+          (b > bins - 2 || v > monoMag[b + 1]) &&
+          (b > bins - 3 || v > monoMag[b + 2])
+            ? 1
+            : 0;
+      }
+      // Each bin belongs to the nearest peak (region boundaries at midpoints).
+      let last = -1;
+      for (let b = 0; b < bins; b++) {
+        if (isPeak[b]) {
+          if (last < 0) for (let k = 0; k < b; k++) owner[k] = b;
+          else {
+            const mid = (last + b) >> 1;
+            for (let k = last; k <= mid; k++) owner[k] = last;
+            for (let k = mid + 1; k < b; k++) owner[k] = b;
+          }
+          owner[b] = b;
+          last = b;
+        }
+      }
+      if (last < 0) for (let k = 0; k < bins; k++) owner[k] = k;
+      else for (let k = last; k < bins; k++) owner[k] = last;
+
+      for (let b = 0; b < bins; b++) {
+        if (owner[b] !== b) continue;
+        const omega = (TWO_PI * b) / N;
+        if (ha > 0) {
+          const dev = principal(monoPhase[b] - prevPhase[b] - omega * ha);
+          synthPhase[b] = synthPhase[b] + (omega + dev / ha) * HS;
+        } else {
+          synthPhase[b] = synthPhase[b] + omega * HS;
+        }
+      }
+      for (let b = 0; b < bins; b++) {
+        const p = owner[b];
+        if (p !== b) synthPhase[b] = synthPhase[p] + (monoPhase[b] - monoPhase[p]);
+      }
+      if (transient) for (let b = resetBin; b < bins; b++) synthPhase[b] = monoPhase[b];
+      for (let b = 0; b < bins; b++) synthPhase[b] = principal(synthPhase[b]);
+    }
+    for (let b = 0; b < bins; b++) prevPhase[b] = monoPhase[b];
+    prevPos = pos;
+    first = false;
+
+    // Rotate every channel by the same correction, inverse FFT, overlap-add.
+    for (let c = 0; c < C; c++) {
+      const r = re[c];
+      const ii = im[c];
+      for (let b = 0; b < bins; b++) {
+        const rot = synthPhase[b] - monoPhase[b];
+        const cr = Math.cos(rot);
+        const ci = Math.sin(rot);
+        const xr = r[b] * cr - ii[b] * ci;
+        const xi = r[b] * ci + ii[b] * cr;
+        r[b] = xr;
+        ii[b] = xi;
+      }
+      for (let b = bins; b < N; b++) {
+        r[b] = r[N - b];
+        ii[b] = -ii[N - b];
+      }
+      fft(r, ii, true);
+      const dst = out[c];
+      for (let i = 0; i < N; i++) {
+        const j = outStart + i;
+        if (j >= 0 && j < outLength) dst[j] += r[i] * win[i];
+      }
+    }
+    for (let i = 0; i < N; i++) {
+      const j = outStart + i;
+      if (j >= 0 && j < outLength) norm[j] += win[i] * win[i];
     }
   }
-  for (let i = 0; i < outLen; i++) if (norm[i] > 1e-8) out[i] /= norm[i];
+  for (let c = 0; c < C; c++) {
+    const dst = out[c];
+    for (let i = 0; i < outLength; i++) if (norm[i] > 1e-6) dst[i] /= norm[i];
+  }
   return out;
 }
 
-// Linear-interpolating resample to an exact target length.
-export function resampleTo(signal: Float32Array, targetLength: number): Float32Array {
-  const out = new Float32Array(Math.max(0, targetLength));
-  if (signal.length === 0 || targetLength === 0) return out;
-  if (targetLength === 1) {
-    out[0] = signal[0];
-    return out;
-  }
-  const scale = (signal.length - 1) / (targetLength - 1);
-  for (let i = 0; i < targetLength; i++) {
-    const x = i * scale;
-    const i0 = Math.floor(x);
-    const i1 = Math.min(signal.length - 1, i0 + 1);
-    const frac = x - i0;
-    out[i] = signal[i0] * (1 - frac) + signal[i1] * frac;
-  }
-  return out;
-}
-
-// Pitch-shift by `semitones` while preserving duration: stretch by the pitch
-// factor, then resample back to the original length.
-export function pitchShift(signal: Float32Array, semitones: number, fftSize = DEFAULT_FFT): Float32Array {
-  if (Math.abs(semitones) < 1e-6) return signal.slice();
-  const factor = Math.pow(2, semitones / 12);
-  const stretched = timeStretch(signal, factor, fftSize);
-  return resampleTo(stretched, signal.length);
-}
-
-// Conform one signal to a target tempo and key in a single phase-vocoder pass:
-// final length = round(len · timeRatio) (tempo) and pitch shifted by `semitones`.
-// Combining lets us stretch once (by timeRatio · pitchFactor) and resample to the
-// tempo-target length, which divides out the pitch factor.
-export function conformSignal(signal: Float32Array, timeRatio: number, semitones: number, fftSize = DEFAULT_FFT): Float32Array {
-  const targetLen = Math.max(1, Math.round(signal.length * timeRatio));
-  if (Math.abs(timeRatio - 1) < 1e-6 && Math.abs(semitones) < 1e-6) return signal.slice();
-  const pitchFactor = Math.pow(2, semitones / 12);
-  const stretched = timeStretch(signal, timeRatio * pitchFactor, fftSize);
-  return resampleTo(stretched, targetLen);
-}
-
-// Per-channel conform (mirrors conformSignal across a stereo/multi-channel part).
-export function conformChannels(
-  channels: Float32Array[],
-  timeRatio: number,
-  semitones: number,
-  fftSize = DEFAULT_FFT,
-): Float32Array[] {
-  return channels.map((ch) => conformSignal(ch, timeRatio, semitones, fftSize));
-}
-
-// Nearest-octave semitone distance from one key tonic to another, in [-6, 6].
-export function semitoneDistance(fromTonic: number, toTonic: number): number {
-  return ((toTonic - fromTonic + 18) % 12) - 6;
+/** Constant-ratio stretch: output length = round(len · ratio), pitch preserved. */
+export function stretchRatio(channels: Float32Array[], ratio: number): Float32Array[] {
+  const len = channels[0]?.length ?? 0;
+  const outLen = Math.max(1, Math.round(len * ratio));
+  if (Math.abs(ratio - 1) < 1e-9) return channels.map((c) => c.slice());
+  return stretchChannels(channels, outLen, (t) => t / ratio);
 }
