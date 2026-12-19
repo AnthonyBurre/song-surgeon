@@ -55,6 +55,14 @@ export const icons = {
   sparkle: () => svg(I('<path d="M12 3v4M12 17v4M3 12h4M17 12h4M6.3 6.3l2.5 2.5M15.2 15.2l2.5 2.5M6.3 17.7l2.5-2.5M15.2 8.8l2.5-2.5"/>')),
   wand: () => svg(I('<path d="m4 20 11-11m2-5 .8 1.7L19.5 6.5l-1.7.8L17 9l-.8-1.7L14.5 6.5l1.7-.8zM9 3l.5 1L10.5 4.5l-1 .5L9 6l-.5-1-1-.5 1-.5z"/>')),
   x: () => svg(I('<path d="M6 6l12 12M18 6 6 18"/>')),
+  plus: () => svg(I('<path d="M12 5v14M5 12h14"/>')),
+  check: () => svg(I('<path d="m5 12.5 4.5 4.5L19 7"/>')),
+  stop: () => svg(`<svg viewBox="0 0 24 24" aria-hidden="true"><rect fill="currentColor" x="6" y="6" width="12" height="12" rx="2"/></svg>`),
+  link: () => svg(I('<path d="M10 14a4.5 4.5 0 0 0 6.4 0l3-3a4.5 4.5 0 0 0-6.4-6.4l-1 1M14 10a4.5 4.5 0 0 0-6.4 0l-3 3a4.5 4.5 0 0 0 6.4 6.4l1-1"/>')),
+  swap: () => svg(I('<path d="M4 8h13m0 0-3.5-3.5M17 8l-3.5 3.5M20 16H7m0 0 3.5-3.5M7 16l3.5 3.5"/>')),
+  trash: () => svg(I('<path d="M5 7h14M10 7V4.8h4V7M7 7l1 12.5h8L17 7"/>')),
+  layers: () => svg(I('<path d="m12 4 8.5 4.5L12 13 3.5 8.5zM3.5 12.5 12 17l8.5-4.5M3.5 16.5 12 21l8.5-4.5"/>')),
+  disc: () => svg(I('<circle cx="12" cy="12" r="8.5"/><circle cx="12" cy="12" r="2.5"/>')),
   key: () => svg(I('<circle cx="12" cy="12" r="8.5"/><circle cx="12" cy="12" r="4"/><path d="M12 3.5V8M20.5 12H16"/>')),
 };
 

@@ -17,8 +17,23 @@ The app was rebuilt from the ground up around the idea of **loops as rings**.
 - [x] Full-mix export with look-ahead limiting
 - [x] Built-in demo tracks with known tempo/key/stems, used as regression tests
 
+## Status — v4 (live set)
+
+- [x] Second page: songs as tabs → crate of loops → live set
+- [x] Loops conformed to an exact bar length at the set tempo, key-matched on the Camelot wheel, loudness-levelled across songs
+- [x] Quantised launch (beat / bar / phrase), withdrawable pending launches and stops
+- [x] Per-loop fader and one-knob DJ filter; re-pitch and halve while playing (swapped in on the next bar)
+- [x] Set platter: every playing loop as its own ring, comets at each loop's own rate
+- [x] Morph pairs with suggestions from the analogue matcher: fade, filter hand-over, swap
+- [x] Automatic takes; offline, sample-exact re-render to 24-bit WAV
+
 ## Next
 
+- [ ] Separate rolling basslines (16ths between kicks) into their own layer — today they smear into kick + chords
+- [ ] Tempo changes while the set plays (re-conform and re-anchor the grid on a bar)
+- [ ] MIDI controller mapping for pads, faders and morphs
+- [ ] Stream long takes to disk in chunks instead of rendering in memory
+- [ ] Save a crate (IndexedDB) so a set survives a reload
 - [ ] Tempo ramp in Hold modes for the bodies (currently a constant stretch)
 - [ ] Echo-out exit (feedback delay tail) and a reverb wash
 - [ ] Per-lane gain handles in the arranger (the model already has `gainDb`)
@@ -38,3 +53,6 @@ The app was rebuilt from the ground up around the idea of **loops as rings**.
 | Onset latency | `onsetCurves()` | 0.58 windows — calibrated on material with known onsets. |
 | Limiter | `src/dsp/filters.ts` | −0.8 dBFS ceiling, 5 ms look-ahead, 120 ms release. |
 | Filter sweep Q | `src/dsp/mixdown.ts` | `FILTER_Q` 1.1 — raise for a more resonant DJ-filter sound. |
+| Set loudness | `src/app/liveSet.ts` | `TARGET_RMS` 0.15 per source loop, `MASTER_GAIN` 0.85 into the master limiter. |
+| Morph curves | `src/app/liveEngine.ts` | `inCurve` / `outCurve` per style; filter hand-over sweeps 90 Hz → open (in) and 20 Hz → 3.5 kHz (out). |
+| DJ filter range | `filterCutoffs()` in `src/app/liveEngine.ts` | Low-pass down to 150 Hz, high-pass up to 6 kHz, Q 1.1. |

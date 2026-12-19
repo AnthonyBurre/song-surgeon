@@ -5,18 +5,28 @@
 let ctx: AudioContext | null = null;
 let masterBus: GainNode | null = null;
 
+/**
+ * The master bus: a gain into a fast, hard-kneed compressor acting as a safety
+ * limiter. Built the same way for the live context and for offline renders, so
+ * an exported set sounds exactly like what was heard.
+ */
+export function buildMaster(c: BaseAudioContext, dest: AudioNode): GainNode {
+  const comp = c.createDynamicsCompressor();
+  comp.threshold.value = -1;
+  comp.knee.value = 0;
+  comp.ratio.value = 20;
+  comp.attack.value = 0.002;
+  comp.release.value = 0.12;
+  const bus = c.createGain();
+  bus.connect(comp);
+  comp.connect(dest);
+  return bus;
+}
+
 export function audio(): AudioContext {
   if (!ctx) {
     ctx = new AudioContext({ latencyHint: 'interactive' });
-    const comp = ctx.createDynamicsCompressor();
-    comp.threshold.value = -1;
-    comp.knee.value = 0;
-    comp.ratio.value = 20;
-    comp.attack.value = 0.002;
-    comp.release.value = 0.12;
-    masterBus = ctx.createGain();
-    masterBus.connect(comp);
-    comp.connect(ctx.destination);
+    masterBus = buildMaster(ctx, ctx.destination);
   }
   return ctx;
 }

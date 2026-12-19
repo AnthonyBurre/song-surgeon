@@ -1,7 +1,12 @@
 # Song Surgeon
 
-Split two songs into **loop rings**, line up the layers that mirror each other,
-and stitch a tempo- and key-matched transition — entirely in the browser.
+Split songs into **loop rings**, then either stitch two of them into a
+tempo- and key-matched transition, or pull loops out of any number of songs
+and play them as a live set — entirely in the browser.
+
+The header switches between the two pages.
+
+### Transition
 
 1. **Choose a loop** in each song. The beat grid, key and a good starting
    phrase are found for you; drag the loop, stretch it, or click a bar.
@@ -20,7 +25,39 @@ and stitch a tempo- and key-matched transition — entirely in the browser.
    background; play it with both platters spinning in sync, or export the
    preview or the full mix.
 
-Hit **Try the demo** to watch the whole thing happen on two synthesised tracks.
+### Live set
+
+1. **Pull loops out of songs.** Load as many songs as you like (each gets a
+   tab). Every song is a full deck: beat grid, loop picker, rings, layers. Send
+   a layer to the crate with its **+**, drag it across, take every layer with
+   **All to crate**, or keep the whole unsplit loop with **Whole loop**.
+2. **The crate.** Every loop is stretched to exactly its bar count at the set
+   tempo and, if it's tonal, pitched onto a key that's Camelot-compatible with
+   the set's key (auto from the first tonal loop, or pick one). Loops from
+   different songs are levelled against each other. Each one is a pad with its
+   own ring, a volume fader and a one-knob DJ filter (left low-pass, right
+   high-pass). The **⋯** inspector renames, re-pitches, halves (8 → 4 → 2 → 1
+   bars), pairs, downloads (as played) or removes it.
+3. **Play.** Click a pad's ring and it launches on the next beat, bar or
+   phrase; click again to stop on the next one (or take back a pending change).
+   The set platter shows every playing loop as a ring with its own comet, so a
+   1-bar hat loop laps a 4-bar chord loop four times. The hub is the transport;
+   space plays and stops; play after a stop brings back what was playing.
+4. **Morph.** Pair two loops (suggested pairs come from the same matching
+   that pairs analogues on the transition page, judged after key shifts) and
+   one button hands one over to the other across 1–8 bars: an equal-power
+   **fade**, a **filter** hand-over (the old loop thins out through a rising
+   high-pass while the new one opens through a low-pass), or a clean **swap**
+   on the bar. Press it again to go back.
+5. **Takes.** Every run of the set is recorded, without your having to
+   remember a record button. Each action is logged with its exact audio-clock
+   time; **Export WAV** replays the log through an identical audio graph on an
+   `OfflineAudioContext`, so the file is a sample-exact, full-quality re-render
+   of the performance, not a realtime capture.
+
+Hit **Try the demo** on either page to watch it happen on two synthesised
+tracks. On the live page the demo fills the crate, pairs the best matches and
+queues a groove: press play.
 
 ## How it works
 
@@ -36,6 +73,8 @@ UI never blocks.
 | Rings | [`ui/platter.ts`](src/ui/platter.ts) | Canvas renderer: pre-rendered lit/dim rings, a conic-gradient comet tail behind the sweep arm, per-ring live level from analysers, a split animation that grows the layers out of the source ring. |
 | Matching | [`dsp/match.ts`](src/dsp/match.ts) | Role + 24-band timbre + 16-step rhythm (drums) or key-shifted chroma (tones), matched greedily. |
 | Conform | [`dsp/stretch.ts`](src/dsp/stretch.ts), [`dsp/conform.ts`](src/dsp/conform.ts) | Phase vocoder with identity phase locking, transient phase reset and stereo-coherent phase, driven by an arbitrary time map; windowed-sinc resampling for pitch. Loops are conformed circularly so they stay seamless. |
+| Live engine | [`app/liveEngine.ts`](src/app/liveEngine.ts), [`app/liveSet.ts`](src/app/liveSet.ts) | Looping buffer voices launched on one audio clock; a channel strip per loop (DJ filter, morph sweeps, fader, meter); morph curves drawn with linear segments; pending launches and stops can be withdrawn. The operation log replays offline for export and is tested against a fake audio context ([`app/liveEngine.test.ts`](src/app/liveEngine.test.ts)). |
+| Set rings | [`ui/setPlatter.ts`](src/ui/setPlatter.ts), [`ui/ring.ts`](src/ui/ring.ts) | Rings slide into register order as loops come and go; each ring's comet is a single conic-gradient fill. |
 | Mixdown | [`dsp/mixdown.ts`](src/dsp/mixdown.ts) | Lanes phase-locked to each song's bar grid, fades and RBJ filter sweeps, the whole bridge warped through a tempo ramp ([`dsp/timeline.ts`](src/dsp/timeline.ts)), junction crossfades, and a look-ahead limiter. |
 
 Separation quality is regression-tested against the demo tracks' true synth
@@ -46,8 +85,13 @@ above 0.75 with the real clap and hats, the kick above 0.6.
 
 Pulling a finished mix apart is approximate: drums separate cleanly, tonal
 instruments that share a register and rhythm can land in the same ring. Split
-and merge are there to fix that by hand. The beat grid assumes a steady 4/4
-pulse (fix the BPM or downbeat with the grid tools if it's wrong).
+and merge are there to fix that by hand. A rolling bassline that plays
+between every kick (demo B's, for one) currently isn't given a ring of its own:
+it ends up split across the kick and chord layers. The beat grid assumes a
+steady 4/4 pulse (fix the BPM or downbeat with the grid tools if it's wrong).
+The live set's tempo is locked while it plays (stop to change it), and a take
+renders in memory, so very long sets need RAM to match (about 0.4 GB per 10
+minutes).
 
 ## Develop
 

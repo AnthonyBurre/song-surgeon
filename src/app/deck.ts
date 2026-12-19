@@ -85,7 +85,8 @@ export class Deck extends Emitter<{
   status: void;
   mix: void;
 }> {
-  readonly id: DeckId;
+  /** 'A' / 'B' on the transition page; a number for live-page sources. */
+  readonly id: string;
   name = '';
   buffer: AudioBuffer | null = null;
   channels: Float32Array[] = [];
@@ -111,7 +112,7 @@ export class Deck extends Emitter<{
   private sourceKey = '';
   private generation = 0;
 
-  constructor(id: DeckId) {
+  constructor(id: string) {
     super();
     this.id = id;
   }
@@ -132,6 +133,10 @@ export class Deck extends Emitter<{
   get totalBars(): number {
     if (!this.grid) return 0;
     return Math.max(0, Math.floor((this.duration - this.grid.downbeat - LOOP_CROSSFADE) / this.barSec));
+  }
+  /** RMS of the loop the layers were cut from (the layers' powers add up to it). */
+  get layersRms(): number {
+    return Math.sqrt(this.layers.reduce((a, l) => a + l.energy * l.energy, 0)) || this.loopRms;
   }
   get hasLayers(): boolean {
     return this.layers.length > 0;

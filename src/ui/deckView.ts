@@ -9,6 +9,16 @@ import { wake } from './ticker';
 import type { Detail } from '../dsp/separate';
 
 const LOOP_LENGTHS = [1, 2, 4, 8, 16];
+
+/** How a deck on the live page hands loops to the crate. */
+export interface Collector {
+  layer(l: Layer): void;
+  loop(): void;
+  has(origin: string): boolean;
+}
+
+/** Drag payload for a layer row: "<deck id>:<layer id>". */
+export const LAYER_DRAG = 'application/x-song-surgeon-layer';
 const STREAM_NAMES = { perc: 'Drums', tonal: 'Tonal', mixed: 'Mixed' } as const;
 
 export class DeckView {
@@ -29,11 +39,13 @@ export class DeckView {
   private listHead: HTMLElement;
   private checked = new Set<string>();
   private fileInput: HTMLInputElement;
+  private loopBtn: HTMLButtonElement | null;
 
   constructor(
     private deck: Deck,
     private role: { title: string; sub: string; accent: string },
     ringState: () => RingState,
+    private collect: Collector | null = null,
   ) {
     const accent = role.accent;
     this.fileInput = h('input', { type: 'file', accept: 'audio/*', hidden: true, onchange: () => this.pick() });
@@ -106,12 +118,15 @@ export class DeckView {
       'small',
     );
     this.splitBtn = h('button', { class: 'btn primary split-btn', type: 'button', onclick: () => void deck.separate() }, icons.scissors(), h('span', null, 'Split into layers'));
+    this.loopBtn = collect
+      ? h('button', { class: 'btn collect-loop', type: 'button', title: 'Put the whole loop, unsplit, in the crate', onclick: () => collect.loop() }, icons.plus(), h('span', null, 'Whole loop'))
+      : null;
     const platterCol = h(
       'div',
       { class: 'platter-col' },
       h('div', { class: 'platter-wrap' }, this.platter.el, this.drop),
       this.status,
-      h('div', { class: 'split-row' }, this.detailSeg, this.splitBtn),
+      h('div', { class: 'split-row' }, this.detailSeg, this.splitBtn, this.loopBtn),
     );
 
     this.listHead = h('div', { class: 'layers-head' });
@@ -148,6 +163,11 @@ export class DeckView {
     };
 
     for (const ev of ['track', 'grid', 'selection', 'layers', 'status', 'mix'] as const) deck.on(ev, () => this.sync());
+    this.sync();
+  }
+
+  /** Re-draw (e.g. after the crate changed). */
+  refresh(): void {
     this.sync();
   }
 
@@ -206,6 +226,7 @@ export class DeckView {
     this.splitBtn.disabled = !loaded || sep;
     (this.splitBtn.lastChild as HTMLElement).textContent = sep ? 'Splitting…' : d.hasLayers ? (d.stale ? 'Split new loop' : 'Split again') : 'Split into layers';
     this.splitBtn.classList.toggle('pulse', loaded && !d.hasLayers && !sep);
+    if (this.loopBtn) this.loopBtn.disabled = !loaded || sep;
 
     this.renderList();
   }
@@ -242,7 +263,23 @@ export class DeckView {
       this.checked.size >= 2 ? ` Merge ${this.checked.size}` : ' Merge',
     );
     const zipBtn = h('button', { class: 'mini', type: 'button', title: 'Download every layer as a 24-bit WAV, zipped', onclick: () => this.exportStems() }, icons.download(), ' Stems');
+    const c = this.collect;
+    const collectAll = c
+      ? h(
+          'button',
+          {
+            class: 'mini accent',
+            type: 'button',
+            title: 'Put every layer in the crate',
+            disabled: d.stale || d.layers.every((l) => c.has(`${d.id}:${l.id}`)),
+            onclick: () => d.layers.forEach((l) => c.layer(l)),
+          },
+          icons.plus(),
+          ' All to crate',
+        )
+      : null;
     this.listHead.append(h('span', { class: 'layers-title' }, `${d.layers.length} layers`), h('span', { class: 'spacer' }), merge, zipBtn);
+    if (collectAll) this.listHead.append(collectAll);
 
     // Rows run rim → core so the list reads top-down like the rings outside-in.
     const rows = [...d.layers].reverse();
@@ -286,7 +323,7 @@ export class DeckView {
     const share = Math.round(l.share * 100);
     const toggle = (label: string, on: boolean, title: string, fn: (e: MouseEvent) => void) =>
       h('button', { class: `tog${on ? ' on' : ''}`, type: 'button', title, onclick: fn }, label);
-    return h(
+    const row = h(
       'div',
       { class: `layer-row${audible ? '' : ' silent'}${l.solo ? ' solo' : ''}`, style: `--c:${l.color}` },
       check,
@@ -313,7 +350,36 @@ export class DeckView {
         toggle('M', l.muted, 'Mute', () => d.toggleMute(l.id)),
         h('button', { class: 'tog icon', type: 'button', title: 'Split this layer in two', onclick: () => void d.splitLayer(l.id) }, icons.scissors()),
         h('button', { class: 'tog icon', type: 'button', title: 'Download WAV', onclick: () => this.exportLayer(l) }, icons.download()),
+        this.collectButton(l),
       ),
+    );
+    if (this.collect && !d.stale) {
+      row.draggable = true;
+      row.title = 'Drag into the crate';
+      row.addEventListener('dragstart', (e) => {
+        e.dataTransfer?.setData(LAYER_DRAG, `${d.id}:${l.id}`);
+        if (e.dataTransfer) e.dataTransfer.effectAllowed = 'copy';
+        row.classList.add('dragged');
+      });
+      row.addEventListener('dragend', () => row.classList.remove('dragged'));
+    }
+    return row;
+  }
+
+  private collectButton(l: Layer): HTMLElement | null {
+    const c = this.collect;
+    if (!c) return null;
+    const inCrate = c.has(`${this.deck.id}:${l.id}`);
+    return h(
+      'button',
+      {
+        class: `tog icon collect${inCrate ? ' on' : ''}`,
+        type: 'button',
+        title: this.deck.stale ? 'The loop has moved — split again first' : inCrate ? 'In the crate' : 'Add to the crate',
+        disabled: this.deck.stale || inCrate,
+        onclick: () => c.layer(l),
+      },
+      inCrate ? icons.check() : icons.plus(),
     );
   }
 
