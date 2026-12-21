@@ -26,10 +26,12 @@ The app was rebuilt from the ground up around the idea of **loops as rings**.
 - [x] Set platter: every playing loop as its own ring, comets at each loop's own rate
 - [x] Morph pairs with suggestions from the analogue matcher: fade, filter hand-over, swap
 - [x] Automatic takes; offline, sample-exact re-render to 24-bit WAV
+- [x] Basslines split off the kick by a beat-level repetition model (rolling and off-beat basses get their own ring)
 
 ## Next
 
-- [ ] Separate rolling basslines (16ths between kicks) into their own layer — today they smear into kick + chords
+- [ ] Pull a bassline's upper harmonics out of a pad in the same register (demo B's bass layer is ~0.4 vs. the true stem)
+- [ ] "More" detail can produce two kick layers — merge them
 - [ ] Tempo changes while the set plays (re-conform and re-anchor the grid on a bar)
 - [ ] MIDI controller mapping for pads, faders and morphs
 - [ ] Stream long takes to disk in chunks instead of rendering in memory
@@ -48,6 +50,7 @@ The app was rebuilt from the ground up around the idea of **loops as rings**.
 | `DETAIL` presets | `src/dsp/separate.ts` | Drum band priors, upper tonal registers, rhythm-merge threshold, fold threshold per detail level. |
 | `STREAM_PRESENCE` | `src/dsp/separate.ts` | Below this perceptual share a stream gets a single component. |
 | Kick-body decay | `separate()` in `src/dsp/separate.ts` | Envelope time constant (0.16 s) the kick-body activation is pinned to. |
+| Kick / bass split | `src/dsp/separate.ts` | `LOW_TONAL_HZ` 200 (which components are split), `REP_PHASES` 24 per beat, `REP_PERCENTILE` 0.25 across beats, `MIN_BASS_RAW` 2 % unweighted to keep a bassline, `BASS_REGISTER_HZ` 260 (pieces merged into one bass). |
 | HPSS widths | `separate()` | `timeWidth` 19 frames, `freqWidth` 21 bins. |
 | Tempo prior | `src/dsp/tempo.ts` | `PRIOR_BPM` 122, `PRIOR_OCT` 0.8, search 70–190 BPM. |
 | Onset latency | `onsetCurves()` | 0.58 windows — calibrated on material with known onsets. |

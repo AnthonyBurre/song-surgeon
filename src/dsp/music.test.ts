@@ -125,12 +125,40 @@ describe('separation quality vs. the true stems', () => {
   const best = (name: string) => Math.max(...layers.map((l) => corr(downmix(l.channels), stem(name))));
 
   it('isolates the drums', () => {
-    expect(best('kick')).toBeGreaterThan(0.6);
+    expect(best('kick')).toBeGreaterThan(0.9);
     expect(best('clap')).toBeGreaterThan(0.75);
     expect(best('hats')).toBeGreaterThan(0.75);
   });
   it('finds the bass and the chords', () => {
-    expect(best('bass')).toBeGreaterThan(0.35);
+    expect(best('bass')).toBeGreaterThan(0.6);
     expect(best('chords')).toBeGreaterThan(0.3);
+  });
+});
+
+describe('a rolling bassline gets a layer of its own', () => {
+  // Demo B's bass plays the 16ths between kicks, sharing the kick's sub bins.
+  const track = demoB(SR, true);
+  const start = 0.48 + 16 * (240 / 128);
+  const crop = cropLoop(track.channels, start, 4, 128);
+  const layers = separate({ channels: crop.channels, sampleRate: SR, loopLength: crop.len, crossfade: crop.xf, bars: 4, detail: 'balanced' });
+  const a = Math.round(start * SR);
+  const stem = (name: string) => downmix(track.stems![name]).slice(a, a + crop.len);
+  const corr = (x: Float32Array, y: Float32Array) => {
+    let d = 0;
+    let nx = 0;
+    let ny = 0;
+    for (let i = 2000; i < x.length; i++) {
+      d += x[i] * y[i];
+      nx += x[i] * x[i];
+      ny += y[i] * y[i];
+    }
+    return d / Math.sqrt(nx * ny);
+  };
+  it('separates bass from kick', () => {
+    const bass = layers.find((l) => l.role === 'bass');
+    expect(bass).toBeTruthy();
+    expect(corr(downmix(bass!.channels), stem('bass'))).toBeGreaterThan(0.35);
+    const kick = layers.find((l) => l.role === 'kick')!;
+    expect(corr(downmix(kick.channels), stem('kick'))).toBeGreaterThan(0.9);
   });
 });
