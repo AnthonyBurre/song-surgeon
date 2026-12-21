@@ -10,6 +10,10 @@
 // 4. Score-informed kick body: one tonal component's activation is pinned to
 //    the kick's decaying envelope, so the kick's sustained boom (which HPSS
 //    calls "harmonic") is pulled back into the kick.
+// 4b. Kick vs. bassline in the sub: the low tonal component that remains still
+//    holds both (same few bins). A beat-level repetition model separates them —
+//    the kick is the same on every beat, the bassline follows the chords — so
+//    the kick's part goes to the kick and the rest stays a bassline.
 // 5. Regrouping by co-activation: tonal components that ring out after a drum
 //    hit join that drum; tonal components sharing a rhythmic fingerprint on the
 //    bar grid fuse into one instrument; inaudible scraps are folded away.
@@ -178,6 +182,11 @@ interface Candidate {
   /** Perceptual level per frame — for co-activation. */
   act: Float32Array;
   centroid: number;
+  /**
+   * Unweighted power share, set on a bassline split off the kick: A-weighting
+   * all but mutes sub-bass, which mustn't make the bass look too quiet to keep.
+   */
+  rawShare?: number;
 }
 
 /** How STFT frames map onto the loop, for folding activations onto the bar grid. */
@@ -320,6 +329,85 @@ function pearson(a: Float32Array, b: Float32Array): number {
   return d > 0 ? num / d : 0;
 }
 
+/** Tonal components centred below this (Hz) can hold a kick's sub tail. */
+const LOW_TONAL_HZ = 200;
+/** Tonal pieces centred below this (Hz) are one bass instrument. */
+const BASS_REGISTER_HZ = 260;
+/** A bassline split off the kick stands on its own above this unweighted share. */
+const MIN_BASS_RAW = 0.02;
+/** Repetition model: positions per beat, and the percentile taken across beats. */
+const REP_PHASES = 24;
+const REP_PERCENTILE = 0.25;
+
+/** The share that decides whether a layer is too quiet to stand on its own. */
+function keepShare(c: Candidate): number {
+  const raw = c.rawShare ?? 0;
+  return Math.max(c.share, raw >= MIN_BASS_RAW ? raw : 0);
+}
+
+/** Unweighted power of a mask's portion of the loop. */
+function plainShare(mask: Float32Array, mag: Float32Array): number {
+  let num = 0;
+  let den = 0;
+  for (let i = 0; i < mag.length; i++) {
+    const p = mag[i] * mag[i];
+    num += p * mask[i] * mask[i];
+    den += p;
+  }
+  return den > 0 ? num / den : 0;
+}
+
+/**
+ * Beat-level repetition model of one component (cf. REPET). For every bin and
+ * position in the beat, take the level the component reaches on nearly every
+ * beat of the loop (a low percentile across beats). A kick is the same on every
+ * beat; a bassline follows the chords, so in any one bin it's missing on some
+ * beats. Returns, per STFT cell, the share (0..1) the repeating part explains —
+ * the kick's — or null if the loop has too few beats to tell them apart.
+ */
+function repetitionGate(mask: Float32Array, mag: Float32Array, frames: number, bins: number, fold: Fold): Float32Array | null {
+  const beats = fold.bars * 4;
+  if (beats < 8) return null;
+  const beatLen = fold.loopLength / beats;
+  const P = REP_PHASES;
+  const phaseOf = new Int32Array(frames);
+  const beatOf = new Int32Array(frames);
+  for (let t = 0; t < frames; t++) {
+    const centre = t * HOP + FFT / 2 - fold.pad;
+    const pos = ((centre % fold.loopLength) + fold.loopLength) % fold.loopLength;
+    beatOf[t] = Math.min(beats - 1, Math.floor(pos / beatLen));
+    phaseOf[t] = Math.min(P - 1, Math.floor(((pos - beatOf[t] * beatLen) / beatLen) * P));
+  }
+  // Average each (beat, phase) cell first, so every beat counts once.
+  const sum = new Float32Array(beats * P * bins);
+  const cnt = new Float32Array(beats * P);
+  for (let t = 0; t < frames; t++) {
+    const cell = beatOf[t] * P + phaseOf[t];
+    cnt[cell]++;
+    for (let b = 0; b < bins; b++) sum[cell * bins + b] += mag[t * bins + b] * mask[t * bins + b];
+  }
+  const repeating = new Float32Array(P * bins);
+  const vals = new Float32Array(beats);
+  for (let p = 0; p < P; p++)
+    for (let b = 0; b < bins; b++) {
+      let n = 0;
+      for (let k = 0; k < beats; k++) {
+        const c = cnt[k * P + p];
+        if (c > 0) vals[n++] = sum[(k * P + p) * bins + b] / c;
+      }
+      if (!n) continue;
+      const sorted = vals.subarray(0, n).sort();
+      repeating[p * bins + b] = sorted[Math.floor(REP_PERCENTILE * (n - 1))];
+    }
+  const gate = new Float32Array(frames * bins);
+  for (let t = 0; t < frames; t++)
+    for (let b = 0; b < bins; b++) {
+      const y = mag[t * bins + b] * mask[t * bins + b];
+      gate[t * bins + b] = y > 1e-12 ? Math.min(1, repeating[phaseOf[t] * bins + b] / y) : 1;
+    }
+  return gate;
+}
+
 /** Peak-hold with exponential decay: turns attack spikes into note envelopes. */
 function decayed(x: Float32Array, frames: number): Float32Array {
   const k = Math.exp(-1 / frames);
@@ -413,6 +501,8 @@ function regroup(cands: Candidate[], cfg: DetailConfig, fold: Fold): Candidate[]
     const body = list.filter((c) => {
       if (c.stream !== 'tonal' || c.centroid >= 130) return false;
       if (pearson(c.act, env) > 0.5) return true;
+      // Already split against the kick: what's left off the beat is the bassline.
+      if (c.rawShare !== undefined) return false;
       const shape = beatShape(rhythmOf(c.act, fold));
       let after = 0;
       let total = 0;
@@ -462,6 +552,18 @@ function regroup(cands: Candidate[], cfg: DetailConfig, fold: Fold): Candidate[]
     list = list.filter((_, k) => k !== bj);
   }
 
+  // One bassline, one ring: tonal pieces in the bass register (the sub split
+  // off the kick, the body above it) are the same instrument.
+  const bassReg = list.filter((c) => c.stream === 'tonal' && c.centroid < BASS_REGISTER_HZ);
+  if (bassReg.length > 1) {
+    let bass = bassReg[0];
+    for (const c of bassReg.slice(1)) {
+      const raw = Math.max(bass.rawShare ?? 0, c.rawShare ?? 0);
+      bass = { ...merge(bass, c, 'tonal'), rawShare: raw || undefined };
+    }
+    list = [...list.filter((c) => !bassReg.includes(c)), bass];
+  }
+
   let changed = true;
   while (changed && list.length > 1) {
     changed = false;
@@ -482,9 +584,9 @@ function regroup(cands: Candidate[], cfg: DetailConfig, fold: Fold): Candidate[]
   while (list.length > 1) {
     let mi = 0;
     list.forEach((c, i) => {
-      if (c.share < list[mi].share) mi = i;
+      if (keepShare(c) < keepShare(list[mi])) mi = i;
     });
-    if (list[mi].share >= cfg.minShare) break;
+    if (keepShare(list[mi]) >= cfg.minShare) break;
     const small = list[mi];
     let target = -1;
     let best = -Infinity;
@@ -654,11 +756,25 @@ export function separate(input: SeparateInput, progress: Progress = () => {}): L
     const body = tonalCands.shift()!;
     percCands[0] = merge(percCands[0], body, 'perc');
   }
-  const groups = regroup([...percCands, ...tonalCands], cfg, {
-    pad,
-    loopLength,
-    bars,
-  });
+  const fold: Fold = { pad, loopLength, bars };
+  if (percPriors.length > 1) {
+    // Split each low tonal component into the kick's part and the bassline's.
+    for (let i = 0; i < tonalCands.length; i++) {
+      const c = tonalCands[i];
+      if (c.centroid >= LOW_TONAL_HZ) continue;
+      const gate = repetitionGate(c.mask, mag, frames, bins, fold);
+      if (!gate) continue;
+      const toKick = new Float32Array(c.mask.length);
+      const rest = new Float32Array(c.mask.length);
+      for (let j = 0; j < gate.length; j++) {
+        toKick[j] = c.mask[j] * gate[j];
+        rest[j] = c.mask[j] - toKick[j];
+      }
+      percCands[0] = merge(percCands[0], make(toKick, 'tonal'), 'perc');
+      tonalCands[i] = { ...make(rest, 'tonal'), rawShare: plainShare(rest, mag) };
+    }
+  }
+  const groups = regroup([...percCands, ...tonalCands], cfg, fold);
 
   progress(0.86, 'Rendering layers');
   const loopPower = rms(mono) ** 2;

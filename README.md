@@ -57,7 +57,7 @@ The header switches between the two pages.
 
 Hit **Try the demo** on either page to watch it happen on two synthesised
 tracks. On the live page the demo fills the crate, pairs the best matches and
-queues a groove: press play.
+queues a groove: press play, then try the Bass ⇄ Bass morph.
 
 ## How it works
 
@@ -69,7 +69,7 @@ UI never blocks.
 |---|---|---|
 | Beat grid | [`dsp/tempo.ts`](src/dsp/tempo.ts) | Log spectral-flux onsets → autocorrelation with a log-tempo prior → a phase-histogram search pins tempo to 0.001 BPM (with integer snap). Half-beat ambiguity is settled on sub-bass level; the downbeat comes from harmonic change, the backbeat and the kick. |
 | Key | [`dsp/key.ts`](src/dsp/key.ts) | Sustain-filtered chromagram scored against Krumhansl–Kessler and Temperley profiles; Camelot codes, compatibility and the smallest compatible shift. |
-| Layers | [`dsp/separate.ts`](src/dsp/separate.ts) | The loop is analysed *as a cycle* (padded with its own wrap-around). HPSS splits drums from tones; KL-NMF on a log-frequency band axis factorises each. A score-informed component (activation pinned to the kick's envelope) hands the kick's boom back to the kick; tonal tails that ring after a drum join it; rhythmic fingerprints on the bar grid group the rest into instruments. Soft masks sum to one, so the layers add back to the loop exactly. |
+| Layers | [`dsp/separate.ts`](src/dsp/separate.ts) | The loop is analysed *as a cycle* (padded with its own wrap-around). HPSS splits drums from tones; KL-NMF on a log-frequency band axis factorises each. A score-informed component (activation pinned to the kick's envelope) hands the kick's boom back to the kick; a beat-level repetition model then splits what's left in the sub — the part that's the same on every beat is the kick, the part that follows the chords is the bassline (sidechained, off-beat or rolling); tonal tails that ring after a drum join it; rhythmic fingerprints on the bar grid group the rest into instruments. Soft masks sum to one, so the layers add back to the loop exactly. |
 | Rings | [`ui/platter.ts`](src/ui/platter.ts) | Canvas renderer: pre-rendered lit/dim rings, a conic-gradient comet tail behind the sweep arm, per-ring live level from analysers, a split animation that grows the layers out of the source ring. |
 | Matching | [`dsp/match.ts`](src/dsp/match.ts) | Role + 24-band timbre + 16-step rhythm (drums) or key-shifted chroma (tones), matched greedily. |
 | Conform | [`dsp/stretch.ts`](src/dsp/stretch.ts), [`dsp/conform.ts`](src/dsp/conform.ts) | Phase vocoder with identity phase locking, transient phase reset and stereo-coherent phase, driven by an arbitrary time map; windowed-sinc resampling for pitch. Loops are conformed circularly so they stay seamless. |
@@ -78,16 +78,20 @@ UI never blocks.
 | Mixdown | [`dsp/mixdown.ts`](src/dsp/mixdown.ts) | Lanes phase-locked to each song's bar grid, fades and RBJ filter sweeps, the whole bridge warped through a tempo ramp ([`dsp/timeline.ts`](src/dsp/timeline.ts)), junction crossfades, and a look-ahead limiter. |
 
 Separation quality is regression-tested against the demo tracks' true synth
-stems ([`dsp/music.test.ts`](src/dsp/music.test.ts)): the drum layers correlate
-above 0.75 with the real clap and hats, the kick above 0.6.
+stems ([`dsp/music.test.ts`](src/dsp/music.test.ts)), which go through the same
+master filter as the mix: the kick correlates above 0.9 with the real kick,
+the clap and hats above 0.75, demo A's off-beat bass above 0.6, and demo B's
+rolling bass gets a bass layer of its own.
 
 ## What it can and can't do
 
 Pulling a finished mix apart is approximate: drums separate cleanly, tonal
 instruments that share a register and rhythm can land in the same ring. Split
-and merge are there to fix that by hand. A rolling bassline that plays
-between every kick (demo B's, for one) currently isn't given a ring of its own:
-it ends up split across the kick and chord layers. The beat grid assumes a
+and merge are there to fix that by hand. A bassline that plays between the
+kicks gets its own ring, but its upper harmonics can stay with a pad in the
+same register (demo B's bass layer matches the true bass at about 0.4, demo A's
+at about 0.73), and a bassline that repeats the same note on every beat looks
+like part of the kick. The beat grid assumes a
 steady 4/4 pulse (fix the BPM or downbeat with the grid tools if it's wrong).
 The live set's tempo is locked while it plays (stop to change it), and a take
 renders in memory, so very long sets need RAM to match (about 0.4 GB per 10

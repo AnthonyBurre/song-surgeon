@@ -91,7 +91,8 @@ async function loadLiveDemo(): Promise<void> {
     await Promise.all([loading1, s2.loadDemo('B')]);
     await Promise.all([s1.separate(), s2.separate()]);
     for (const d of [s1, s2]) for (const l of d.layers) live.collectLayer(d, l);
-    for (const g of live.suggestions(3)) live.link(g.a.id, g.b.id);
+    // Pair the rhythm section: kick, bass and drums morph best between songs.
+    for (const g of live.suggestions(8)) if (g.a.role === g.b.role && ['kick', 'bass', 'perc', 'hats'].includes(g.a.role)) live.link(g.a.id, g.b.id);
     const pick = (d: typeof s1, ...roles: string[]) => d.layers.filter((l) => roles.includes(l.role)).map((l) => live.clips.find((c) => c.origin === `${d.id}:${l.id}`)?.id);
     live.setScene(pick(s1, 'kick', 'bass', 'hats', 'chords').filter((x): x is string => !!x));
   } finally {

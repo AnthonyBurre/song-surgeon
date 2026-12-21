@@ -14,7 +14,10 @@ export interface DemoTrack {
   name: string;
   channels: Float32Array[];
   sampleRate: number;
-  /** The individual instrument buses, pre-master (for evaluating separation). */
+  /**
+   * The individual instrument buses (for evaluating separation), through the
+   * same master filter and gain as the mix (no limiter), so they sum to it exactly.
+   */
   stems?: Record<string, Float32Array[]>;
 }
 
@@ -205,13 +208,15 @@ function arrangement(bars: number, map: [number, Section][]): Section[] {
   return out;
 }
 
-function master(mix: Canvas, limiter = true): Float32Array[] {
-  // Gentle tilt: trim sub rumble.
-  for (const ch of [mix.L, mix.R]) {
+function master(mix: Canvas, limiter = true, stems?: Record<string, Float32Array[]>): Float32Array[] {
+  // Gentle tilt: trim sub rumble. Linear, so stems get the identical filter.
+  const tilt = (ch: Float32Array) => {
     const hp = new Biquad();
     hp.set('highpass', 28, 0.7, mix.sr);
     for (let i = 0; i < ch.length; i++) ch[i] = hp.process(ch[i]);
-  }
+  };
+  tilt(mix.L);
+  tilt(mix.R);
   let peak = 0;
   for (let i = 0; i < mix.L.length; i++) peak = Math.max(peak, Math.abs(mix.L[i]), Math.abs(mix.R[i]));
   const g = peak > 0 ? (limiter ? 1.6 : 0.95) / peak : 1;
@@ -219,6 +224,12 @@ function master(mix: Canvas, limiter = true): Float32Array[] {
     mix.L[i] *= g;
     mix.R[i] *= g;
   }
+  if (stems)
+    for (const st of Object.values(stems))
+      for (const ch of st) {
+        tilt(ch);
+        for (let i = 0; i < ch.length; i++) ch[i] *= g;
+      }
   if (limiter) limit([mix.L, mix.R], mix.sr, -1, 3, 80);
   return [mix.L, mix.R];
 }
@@ -292,7 +303,7 @@ export function demoA(sr: number, withStems = false): DemoTrack {
   sum(mix, keys, 1);
   sum(mix, arp, 1);
   const stems = withStems ? { kick: [kicksC.L, kicksC.R], clap: [claps.L, claps.R], hats: [hats.L, hats.R], bass: [bass.L, bass.R], chords: [keys.L, keys.R], arp: [arp.L, arp.R] } : undefined;
-  return { name: 'Demo A · Glasswork', channels: master(mix, !withStems), sampleRate: sr, stems };
+  return { name: 'Demo A · Glasswork', channels: master(mix, !withStems, stems), sampleRate: sr, stems };
 }
 
 export function demoB(sr: number, withStems = false): DemoTrack {
@@ -366,5 +377,5 @@ export function demoB(sr: number, withStems = false): DemoTrack {
   sum(mix, pad, 1);
   sum(mix, lead, 1);
   const stems = withStems ? { kick: [kicksC.L, kicksC.R], clap: [claps.L, claps.R], hats: [hats.L, hats.R], bass: [bass.L, bass.R], pad: [pad.L, pad.R], lead: [lead.L, lead.R] } : undefined;
-  return { name: 'Demo B · Undertow', channels: master(mix, !withStems), sampleRate: sr, stems };
+  return { name: 'Demo B · Undertow', channels: master(mix, !withStems, stems), sampleRate: sr, stems };
 }
